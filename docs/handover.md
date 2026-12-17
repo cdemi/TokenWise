@@ -2,9 +2,9 @@
 
 See [README.md](../README.md) for installation and user instructions and [architecture.md](architecture.md) for the module map, policy details, and source evidence.
 
-## Verified checkpoint (final commit pending owner)
+## Verified implementation checkpoint
 
-**Date:** 2026-12-17. Repository base: branch `master` at `c081069` (`Initial commit`), no fork. No commits were made as part of documentation work.
+**Date:** 2026-12-17. Branch `master` at verified implementation commit `e8b292a` (base `c081069` `Initial commit`), no fork.
 
 - [x] Offline test suite: `npm test` exits successfully; `TOKENWISE_LIVE=1 npm test` also passes including the public-feed smoke (live endpoint checks are opt-in and skipped by default).
 - [x] Real OpenCode 2.5.1 end-to-end: `node e2e/opencode.js` passed all 7/7 checks after review fixes against installed OpenCode with loopback mock providers only, including native child `subagent` tool, quota changes Go→Claude→Go across turns, 429 guarded failover, fail-closed behavior, and no real inference.
@@ -15,7 +15,7 @@ See [README.md](../README.md) for installation and user instructions and [archit
 - [x] State handling: corrupt history/observations fail closed with `TokenWiseStateError` (`TOKENWISE_STATE_REPAIR`) and a safe repair message; private directory/config permissions are enforced; explanations are validated and redacted.
 - [x] Owner pins preserved: picker changes and explicit pins persist until `tokenwise: auto`; OpenChamber `ownWork`/operator-child owner-selected pins are preserved and conflicting pins rejected; pool/round/workflow-agent assignments are skipped.
 - [x] Docs updated: README, architecture, and handover include activation/CLI, loopback auth env or snapshot handoff, catalog/usage discovery, enrichment and Artificial Analysis attribution, thresholds/limitations, and the manual recovery playbook. Stale interim notes were removed.
-- [x] Final local checkpoint: committed on `master` with no push and no live configuration changes.
+- [x] Final local checkpoint: verified implementation commit `e8b292a` on `master`; no push and no live configuration changes.
 
 **Not verified / boundaries:** live production inference and provider billing settings were not touched or verified. TokenWise requires overage/extra-usage/credits to be off in the user's accounts, but it does not verify or change those settings. No live configuration was changed; the currently running lead remains unconfigured and is not automatically recovered by TokenWise or these docs.
 

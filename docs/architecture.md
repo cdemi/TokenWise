@@ -4,7 +4,7 @@
 
 TokenWise is a subscription-aware model router plugin for OpenCode 2.5.1 that also runs under the OpenChamber 2.10.2 managed OpenCode instance. It discovers the active trusted catalog, selects only user-confirmed subscription models with fresh quota and capability fit, switches the session model before dispatch, and enforces the approved route at request time. It fails closed and never falls back to paid, overage, extra-usage, or pay-as-you-go routes.
 
-Repository base is branch `master` at commit `c081069` (`Initial commit`), no fork. The repository does not install or modify the live OpenCode/OpenChamber configuration; see [handover.md](handover.md) for verified status and the manual recovery playbook.
+Repository state is branch `master` at verified implementation commit `e8b292a` (base `c081069` `Initial commit`), no fork. The repository does not install or modify the live OpenCode/OpenChamber configuration; see [handover.md](handover.md) for verified status and the manual recovery playbook.
 
 ## Module map
 
