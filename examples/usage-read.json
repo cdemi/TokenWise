@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "action": "usage.read",
+  "data": {
+    "providers": [
+      {
+        "providerId": "codex",
+        "providerName": "Codex",
+        "ok": true,
+        "configured": true,
+        "fetchedAt": 1797546000000,
+        "planLabel": "synthetic demo",
+        "usage": {
+          "windows": {
+            "5h": {
+              "usedPercent": 25,
+              "remainingPercent": 75,
+              "windowSeconds": 18000,
+              "resetAfterSeconds": 900,
+              "resetAt": 1797549600000,
+              "resetAtFormatted": "synthetic",
+              "resetAfterFormatted": "synthetic"
+            },
+            "weekly": {
+              "usedPercent": 20,
+              "remainingPercent": 80,
+              "windowSeconds": 604800,
+              "resetAfterSeconds": 259200,
+              "resetAt": 1797805200000,
+              "resetAtFormatted": "synthetic",
+              "resetAfterFormatted": "synthetic"
+            }
+          }
+        }
+      },
+      {
+        "providerId": "claude",
+        "providerName": "Claude",
+        "ok": true,
+        "configured": true,
+        "fetchedAt": 1797546000000,
+        "planLabel": "synthetic demo",
+        "usage": {
+          "windows": {
+            "5h": {
+              "usedPercent": 30,
+              "remainingPercent": 70,
+              "windowSeconds": 18000,
+              "resetAfterSeconds": 1200,
+              "resetAt": 1797550200000
+            },
+            "7d": {
+              "usedPercent": 15,
+              "remainingPercent": 85,
+              "windowSeconds": 604800,
+              "resetAfterSeconds": 345600,
+              "resetAt": 1797891600000
+            }
+          }
+        }
+      },
+      {
+        "providerId": "opencode-go",
+        "providerName": "OpenCode Go",
+        "ok": true,
+        "configured": true,
+        "fetchedAt": 1797546000000,
+        "planLabel": "synthetic demo",
+        "usage": {
+          "windows": {
+            "5h": {
+              "usedPercent": 45,
+              "remainingPercent": 55,
+              "windowSeconds": null,
+              "resetAfterSeconds": 1500,
+              "resetAt": 1797550800000
+            },
+            "weekly": {
+              "usedPercent": 25,
+              "remainingPercent": 75,
+              "windowSeconds": null,
+              "resetAfterSeconds": 432000,
+              "resetAt": 1797978000000
+            },
+            "monthly": {
+              "usedPercent": 10,
+              "remainingPercent": 90,
+              "windowSeconds": null,
+              "resetAfterSeconds": 1728000,
+              "resetAt": 1799274000000
+            }
+          }
+        }
+      }
+    ]
+  }
+}

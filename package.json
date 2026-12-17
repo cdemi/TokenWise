@@ -1,0 +1,20 @@
+{
+  "name": "tokenwise",
+  "version": "0.1.0",
+  "description": "Subscription-aware model routing for OpenCode",
+  "type": "module",
+  "exports": {
+    ".": "./src/plugin.js"
+  },
+  "bin": {
+    "tokenwise": "./bin/tokenwise.js"
+  },
+  "files": ["src", "bin"],
+  "engines": {
+    "node": ">=22",
+    "opencode": "2.5.1"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

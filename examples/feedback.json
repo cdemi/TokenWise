@@ -1,0 +1,10 @@
+{
+  "providerID": "openai",
+  "id": "gpt-5-mini",
+  "variant": "low",
+  "at": 1797546000000,
+  "ok": true,
+  "latencyMs": 1200,
+  "quality": 0.8,
+  "kind": "explicit"
+}
