@@ -2,7 +2,7 @@
 
 See [README.md](../README.md) for installation and usage, [architecture.md](architecture.md) for the module map and policy details, and [examples/README.md](../examples/README.md) for offline examples.
 
-TokenWise is a routing plugin and setup CLI. `install` writes its private user config and copies its plugin runtime into OpenCode's user plugin directory; it does not modify `opencode.json`, OpenChamber settings, provider accounts, or billing settings, and it cannot verify every provider-side billing option. The npm package will be `@cdemi/tokenwise` once released (not yet published); the checkout uses `node bin/tokenwise.js`, while an installed CLI uses `tokenwise`. The CLI command, agent, and plugin ID remain `tokenwise`.
+TokenWise is a routing plugin and setup CLI. `install` writes its private user config and copies its plugin runtime into OpenCode's user plugin directory; it does not modify `opencode.json`, OpenChamber settings, provider accounts, or billing settings, and it cannot verify every provider-side billing option. The npm package is `@cdemi/tokenwise`; the checkout uses `node bin/tokenwise.js`, while an installed CLI uses `tokenwise`. The CLI command, agent, and plugin ID remain `tokenwise`.
 
 ## Before you change anything
 
@@ -23,7 +23,7 @@ node e2e/setup.js
 node e2e/opencode.js
 ```
 
-`route --demo` uses synthetic time-relative models and quotas in a temporary private state directory, reads no user config, and dispatches nothing. `node e2e/setup.js` is the isolated setup acceptance harness for install, doctor, uninstall, managed setup, and registration. `node e2e/opencode.js` starts isolated OpenCode servers with loopback mock providers; if OpenChamber 2.10.2 is installed (`openchamber` on `PATH` or `OPENCHAMBER_WEB_ROOT`), it also checks the installed quota routes and `usage.read` adapter with fabricated data. Once published (not yet available), the npm package is `@cdemi/tokenwise`, with `npx @cdemi/tokenwise install` or `npm i -g @cdemi/tokenwise` and `tokenwise install` as equivalent paths.
+`route --demo` uses synthetic time-relative models and quotas in a temporary private state directory, reads no user config, and dispatches nothing. `node e2e/setup.js` is the isolated setup acceptance harness for install, doctor, uninstall, managed setup, and registration. `node e2e/opencode.js` starts isolated OpenCode servers with loopback mock providers; if OpenChamber 2.10.2 is installed (`openchamber` on `PATH` or `OPENCHAMBER_WEB_ROOT`), it also checks the installed quota routes and `usage.read` adapter with fabricated data. The npm package is `@cdemi/tokenwise`, with `npx @cdemi/tokenwise install` or `npm i -g @cdemi/tokenwise` and `tokenwise install` as equivalent paths.
 
 ## If quota is exhausted
 

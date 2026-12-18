@@ -1,7 +1,19 @@
 {
   "name": "@cdemi/tokenwise",
   "version": "0.1.0",
-  "description": "Subscription-aware model routing for OpenCode",
+  "description": "Subscription-aware model router for OpenCode and OpenChamber: picks provider, model, and reasoning effort per task, never falling back to pay-as-you-go.",
+  "keywords": [
+    "opencode",
+    "openchamber",
+    "opencode-plugin",
+    "model-routing",
+    "llm",
+    "ai",
+    "chatgpt",
+    "claude",
+    "deepseek",
+    "quota"
+  ],
   "type": "module",
   "repository": {
     "type": "git",

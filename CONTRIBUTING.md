@@ -44,7 +44,7 @@ Publishing is automated by `.github/workflows/ci.yml` using npm trusted publishi
 
 Before the first automated publish, the package owner must configure npm:
 
-1. Own the npm scope `cdemi` (as an npm user or organization account). The unscoped `tokenwise` name is already taken by an unrelated package, so the package is published as `@cdemi/tokenwise` (verified unpublished).
+1. Own the npm scope `cdemi` (as an npm user or organization account). The unscoped `tokenwise` name is already taken by an unrelated package, so the package is published as `@cdemi/tokenwise`.
 2. **Bootstrap the first publish manually.** npm trusted-publisher settings live on an existing package, so from a clean `master` checkout with `package.json` version `0.1.0`, run:
    ```bash
    npm login
