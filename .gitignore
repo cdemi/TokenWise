@@ -1,6 +1,28 @@
 node_modules/
 coverage/
+*.tgz
+
+# Local environment and credential material
 .env
 .env.*
 !.env.example
-*.tgz
+*.pem
+*.key
+*.p12
+*.pfx
+*.token
+*.secret
+.npmrc
+auth.json
+credentials.json
+secrets.json
+
+# Local OpenChamber task handoff state; keep .openchamber/workflows/ shareable
+/.openchamber/notes-todos.json
+
+# Local TokenWise config and state
+/.tokenwise/
+/state/
+/tokenwise-state/
+/tokenwise.config.json
+*.local.json

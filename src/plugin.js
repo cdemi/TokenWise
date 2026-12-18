@@ -4,36 +4,24 @@ import { installHooks } from './hooks.js';
 
 // Plugin.define is an identity function in OpenCode 2.5.1. Export its
 // portable server shape without making the CLI install the server SDK.
-function confirmed(options) {
-  return Array.isArray(options?.policy?.subscriptions) && options.policy.subscriptions.length > 0;
-}
-
 export default {
   id: 'tokenwise',
   setup(ctx) {
     let router;
+    let configuration;
     let pending;
-    let reloadOnAdmission = false;
     async function load() {
       const options = await loadOptions();
-      const created = createRouter(options);
-      reloadOnAdmission = !confirmed(options);
-      return created;
+      const loaded = JSON.stringify(options);
+      if (!router || loaded !== configuration) {
+        router = createRouter(options);
+        configuration = loaded;
+      }
+      return router;
     }
-    const getRouter = async ({ admission = false } = {}) => {
-      if (router && admission && reloadOnAdmission) {
-        router = undefined;
-        reloadOnAdmission = false;
-      }
-      if (router) return router;
-      if (!pending) {
-        pending = load().then(created => {
-          router = created;
-          return created;
-        }).finally(() => {
-          pending = undefined;
-        });
-      }
+    const getRouter = async ({ refresh = false } = {}) => {
+      if (router && !refresh && !pending) return router;
+      pending ??= load().finally(() => { pending = undefined; });
       return pending;
     };
     return installHooks(ctx, {

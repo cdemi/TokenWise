@@ -438,3 +438,92 @@ test('options use the explicit or XDG config and only attach one environment cre
   process.env.TOKENWISE_CONFIG = './config.json';
   await assert.rejects(loadOptions(), /absolute path/);
 });
+
+test('exact-route checks reuse only fresh successful readings, at most 60 seconds and never past reset', async t => {
+  const stateDir = await temporary(t);
+  let time = START;
+  let failing = false;
+  const reads = [];
+  const reset = START + 200_000;
+  const readUsage = async ({ now, only }) => {
+    reads.push(only);
+    const record = { ...provider(now, reset), providerId: 'codex' };
+    return [failing ? { ...record, ok: false, usage: null } : record];
+  };
+  const router = createRouter({ stateDir, now: () => time, readUsage, policy: { subscriptions: ['openai'] }, decide: () => selected });
+  const override = { providerID: 'openai', id: 'gpt-test', variant: 'fast' };
+  const check = (usageReuseMs = 600_000) => router.route({ models: catalog, override, usageReuseMs });
+
+  await check();
+  time += 59_000;
+  await check();
+  assert.deepEqual(reads, [['codex']], 'one upstream read within the 60-second cap');
+  time += 2_000;
+  await check();
+  assert.equal(reads.length, 2, 'reuse is capped at 60 seconds even when more is requested');
+  await router.route({ models: catalog });
+  assert.equal(reads.length, 3, 'a full routing read does not reuse a single-provider entry');
+  assert.equal(reads[2], undefined);
+
+  time = reset - 1_000;
+  await check();
+  time = reset + 1;
+  await check();
+  assert.equal(reads.length, 5, 'a reading is not reused past its reset');
+
+  failing = true;
+  await check();
+  await check();
+  assert.equal(reads.length, 7, 'failed readings are never reused');
+});
+
+test('a newer failure or omission invalidates every older cached reading, including slow stale completions', async t => {
+  const stateDir = await temporary(t);
+  const time = START;
+  const reset = START + 3_600_000;
+  const ok = providerId => ({ ...provider(time, reset), providerId });
+  const failed = providerId => ({ ...ok(providerId), ok: false, usage: null });
+  const reads = [];
+  let next = () => [ok('codex'), ok('claude')];
+  const readUsage = async ({ only }) => { reads.push(only); return next(only); };
+  const decisions = [];
+  const router = createRouter({
+    stateDir, now: () => time, readUsage, policy: { subscriptions: ['openai', 'claude-agent'] },
+    decide: input => { decisions.push(input.providers); return selected; },
+  });
+  const openai = { providerID: 'openai', id: 'gpt-test' };
+  const claude = { providerID: 'claude-agent', id: 'claude-test' };
+  const latest = providerId => decisions.at(-1).find(record => record.providerId === providerId);
+
+  // A targeted failure supersedes the full (aggregate) reading.
+  await router.route({ models: catalog, usageReuseMs: 60_000 });
+  next = () => [failed('codex')];
+  await router.route({ models: catalog, override: openai, usageReuseMs: 0 });
+  next = () => [ok('codex'), ok('claude')];
+  await router.route({ models: catalog, usageReuseMs: 60_000 });
+  assert.equal(reads.length, 3, 'the aggregate entry was dropped after the targeted failure');
+
+  // A full read that omits a provider drops its targeted entry.
+  await router.route({ models: catalog, override: claude, usageReuseMs: 60_000 });
+  assert.equal(reads.length, 3, 'the full read populated the claude entry');
+  next = () => [ok('codex')];
+  await router.route({ models: catalog, usageReuseMs: 0 });
+  next = () => [ok('codex'), ok('claude')];
+  await router.route({ models: catalog, override: claude, usageReuseMs: 60_000 });
+  assert.deepEqual(reads.slice(3), [undefined, ['claude']], 'the omitted provider was re-read');
+
+  // A slower, older full read completes after a newer targeted failure.
+  const slow = Promise.withResolvers();
+  next = () => slow.promise;
+  const stale = router.route({ models: catalog, usageReuseMs: 0 });
+  next = () => [failed('codex')];
+  await router.route({ models: catalog, override: openai, usageReuseMs: 0 });
+  slow.resolve([ok('codex'), ok('claude')]);
+  await stale;
+  assert.equal(latest('codex').ok, false, 'the stale completion cannot override the newer failure');
+  next = () => [ok('codex'), ok('claude')];
+  const before = reads.length;
+  await router.route({ models: catalog, override: openai, usageReuseMs: 60_000 });
+  await router.route({ models: catalog, usageReuseMs: 60_000 });
+  assert.equal(reads.length, before + 2, 'neither cache was repopulated by the stale completion');
+});

@@ -1,128 +1,152 @@
 # TokenWise
 
-Subscription-aware model routing for OpenCode 2.5.1, usable with the OpenChamber 2.10.2 managed OpenCode instance. TokenWise routes only through user-confirmed subscription providers with fresh quota and capability fit. It fails closed on missing, stale, or unknown data and never falls back to paid, overage, extra-usage, or pay-as-you-go routes.
+TokenWise is a subscription-aware model router plugin for OpenCode 2.5.1 and the OpenChamber 2.10.2 managed OpenCode instance. It routes through subscription providers you explicitly confirm, only when quota is fresh and the model fits the task, and blocks instead of falling back to paid, overage, extra-usage, or pay-as-you-go usage.
 
-**Nothing here changes your live configuration.** This repository and its docs do not install, enable, or modify OpenCode, OpenChamber, provider accounts, or the currently running lead. The current lead remains unconfigured and is not automatically recovered; installation and config changes below are explicit user actions.
+## Quick start
 
-## Offline quickstart
+You need:
 
-Requirements: Node.js 22+ (OpenCode 2.5.1 on `PATH` for the e2e harness). These commands need no credentials, network, or real inference:
+- **Node.js 22 or newer**. There are no dependencies to install; `npm install` is not needed.
+- A downloaded copy of this repository (or your local clone) and a terminal in its folder. Run the CLI from this folder. The npm package is not published yet; once `@cdemi/tokenwise` is released, you can run `npx @cdemi/tokenwise install` (or `npm i -g @cdemi/tokenwise` and then `tokenwise install`) instead. The CLI command, agent, and plugin ID remain `tokenwise`.
+- A running **OpenChamber** with at least one supported subscription signed in and reporting fresh quota: ChatGPT/Codex (`openai`), Claude (`claude-agent`), or OpenCode Go (`opencode-go`). OpenCode Go routes only the exact model `deepseek-v4.1-flash`.
+- Paid overage, extra usage, and pay-as-you-go credits turned **off** for those accounts in provider/account and OpenChamber settings. TokenWise cannot see every billing setting or change any of them.
+
+From the downloaded TokenWise folder, run one command:
 
 ```bash
-npm test
-printf '{"prompt":"Summarize the release notes"}\n' | node bin/tokenwise.js route --demo --pretty
-node e2e/opencode.js
+node --version   # must be 22 or newer
+node bin/tokenwise.js install
 ```
 
-- `npm test` runs the unit/CLI suite offline (the opt-in live endpoint smoke test only runs with `TOKENWISE_LIVE=1`).
-- `route --demo` uses synthetic time-relative quotas/models and a temporary private state directory; it reads no user config and dispatches nothing.
-- `e2e/opencode.js` starts an isolated OpenCode 2.5.1 server with loopback mock providers and no inherited credentials. It verifies activation, `switchModel`, quota changes across providers, 429 failover, fail-closed behavior, and the native child `subagent` tool.
+Once `@cdemi/tokenwise` is released on npm (not yet published), the equivalent paths are `npx @cdemi/tokenwise install`, or `npm i -g @cdemi/tokenwise` followed by `tokenwise install`.
 
-## Install (user-owned configuration)
+The installer checks OpenChamber's quota for supported subscriptions, detects subscribed providers with fresh quota, and shows what it will enable. It asks **one confirmation** that paid overage/extra usage and credits are OFF for any newly enabled provider, then writes a private config at `~/.config/tokenwise/config.json` (or `$XDG_CONFIG_HOME/tokenwise/config.json`, mode `600`). It also registers the plugin by copying a self-contained runtime to `$XDG_CONFIG_HOME/opencode/plugins/tokenwise` (default `~/.config/opencode/plugins/tokenwise`), which OpenCode auto-discovers; it does **not** edit `opencode.json`. No JSON editing is needed. Existing OpenCode settings/plugins and existing TokenWise subscriptions are preserved. Providers with overage/extra usage active, stale or unreadable quota, or no quota windows are skipped.
 
-### 1. Add the absolute plugin directory
+When it finishes, reload OpenCode (`/reload`) or restart the OpenChamber managed instance. Then either select the **`tokenwise`** agent and send a prompt, or prefix a prompt with `tokenwise:`:
 
-TokenWise is an OpenCode server plugin. OpenCode 2.5.1 loads a configured absolute path only when it is a **directory** containing `package.json` (this repo's `exports` points to `src/plugin.js`); an absolute file path is rejected. Resolve the repo directory to an absolute path, then add that directory to the `plugins` array:
-
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": ["/absolute/path/to/TokenWise"]
-}
+```text
+tokenwise: Summarize this repository and suggest the next three steps.
 ```
 
-- **OpenCode 2.5.1 standalone:** put this in your user config `~/.config/opencode/opencode.json` (or `$XDG_CONFIG_HOME/opencode/opencode.json`), or in a project `opencode.json` / `.opencode/opencode.json`. OpenCode watches config and reloads plugins; use `/reload` if needed.
-- **OpenChamber managed instance:** OpenChamber launches managed OpenCode with a per-instance `opencode.managed.json` via `OPENCODE_CONFIG` and regenerates that file, so do not edit it. Managed OpenCode still loads your user-level and project config alongside it: add the same absolute plugin directory in user `~/.config/opencode/opencode.json` (or project config) on the machine or container running OpenChamber, then reload the managed instance. The path must be readable by that OpenCode process.
+Follow-up prompts in that session stay routed until you turn routing off. Check readiness at any time with the read-only doctor command:
 
-### 2. User-owned TokenWise config
-
-Create `$XDG_CONFIG_HOME/tokenwise/config.json` (default `~/.config/tokenwise/config.json`) or set `TOKENWISE_CONFIG` to an absolute file path in the environment of the OpenCode/OpenChamber server. Keep the file user-owned; `chmod 600` is recommended (the loader refuses unsafe group/world permission bits). Supported keys are only `stateDir`, `policy`, `baseUrl`, `snapshot`, `snapshotFile`, and `enrichment`.
-
-```json
-{
-  "policy": { "subscriptions": [] },
-  "baseUrl": "http://127.0.0.1:3000",
-  "enrichment": false
-}
+```bash
+node bin/tokenwise.js doctor
 ```
 
-Set `policy.subscriptions` to **only** providers you have explicitly confirmed, from `openai`, `claude-agent`, and `opencode-go`. An empty list blocks routing by design. Credentials belong in the server environment, never in this JSON.
+`doctor` checks Node, plugin registration, your config, and fresh quota for each enabled subscription without changing files or printing secrets. It exits `0` when ready, `2` when not ready, `3` when pending (managed quota can only be verified inside OpenChamber), and `1` on error; it accepts `--json`.
 
-Billing overage/extra usage **must be disabled by the user** in provider/OpenChamber settings; TokenWise does not verify or change billing settings. TokenWise itself ignores credit/balance/overage/extra-usage windows and has no paid fallback.
+### Managed OpenChamber
 
-### 3. Disable competing native failover
+For a managed OpenChamber instance, use its managed usage channel instead of loopback quota HTTP:
 
-OpenChamber's built-in limit failover (fallback model and account switching) competes with TokenWise's guarded retry. Leave OpenChamber's fallback model empty/None and account switching off, and do not use OpenChamber Auto routing for TokenWise sessions. TokenWise also vetoes OpenCode automatic retries for managed sessions except its own single safe switch below.
+```bash
+node bin/tokenwise.js install --managed [--providers openai,claude-agent,opencode-go] [--yes]
+```
 
-## Usage and catalog sources
+`--managed` writes `"quotaSource": "managed"` and enables all three recognized providers unless `--providers` narrows the list. **Prerequisite:** enable OpenChamber's **Agent usage tool** (`usage.read`) in OpenChamber settings; without it TokenWise stays blocked. From a plain shell, managed quota cannot be checked during install, so install reports `pending` and exits `0` until TokenWise checks quota inside OpenChamber on the first routed prompt. From inside OpenChamber's managed process, the injected channel is detected and quota can be verified. `quotaSource: "managed"` cannot be combined with `baseUrl`, `snapshot`, or `snapshotFile`.
 
-- **Model catalog:** discovered live from the active OpenCode catalog and provider/integration metadata (`model.list`, `provider.list`, non-secret integration status). Only active, available, chat/text-capable, non-deprecated models of allowlisted providers are eligible. Paid routes and `subscriptionIncluded: false` are rejected. `opencode-go` allows only `deepseek-v4.1-flash`. OpenAI requires an active OAuth/ChatGPT connection; API-key and environment-key OpenAI routes are excluded. Credential values are never read.
-- **Live usage:** set `baseUrl` to a bare loopback OpenChamber origin (`http://127.0.0.1:3000` or your actual port; `localhost`, `127.0.0.1`, `::1` only). When your instance requires auth, put **one** secret in the server environment, never in config JSON:
-  - `TOKENWISE_COOKIE` — full `Cookie` header value, including the cookie name (for example `name=value`; join multiple cookies with `; `), or
-  - `TOKENWISE_CLIENT_TOKEN` — OpenChamber client token, sent as `Authorization: Bearer`.
-  TokenWise calls `GET /api/quota/providers` and `GET /api/quota/:providerId` (`codex`, `claude`, `opencode-go`), rejects redirects/non-2xx, uses a 5-second timeout, and treats failed/stale readings as ineligible. Standalone authenticated loopback is not verified here; without user auth the endpoint returns 401.
-- **Snapshot handoff:** instead of live auth, use `snapshotFile` (absolute path to a JSON file, max 2 MiB, reread on each route) or inline `snapshot`. Accepts an OpenChamber `usage.read` v1 envelope (`{ "schemaVersion": 1, "ok": true, "action": "usage.read", "data": { "providers": [...] } }`), `{ "providers": [...] }`, or a provider array. The OpenChamber agent `usage.read` tool must be enabled in settings to obtain one. Snapshots and readings must be no older than 5 minutes by default and before their earliest reset; stale, future, failed, or unknown data blocks routing.
-- **CLI bridge:** OpenChamber's `models.search` and `usage.read` tool outputs can be piped directly to `tokenwise route` as `modelsSearch` and `usageRead` (successful envelopes only; failed envelopes are rejected). The CLI is a dry-run router: it never calls a model, runs a shell, or starts a daemon. See [examples/openchamber-bridge.md](examples/openchamber-bridge.md).
+With no explicit quota source (`--base-url`, `TOKENWISE_BASE_URL`, an auth environment variable, or an existing `baseUrl`/snapshot config), `install` probes the host-injected managed channel and prefers it when reachable; explicit sources still win. If the default loopback host is unreachable and you are in an interactive terminal, `install` offers managed setup; non-interactive automation should pass `--managed --yes`. `doctor` exits `3` (pending) outside OpenChamber's managed process and verifies quota through the channel when run inside it.
 
-## Using TokenWise
+### Different port or protected OpenChamber
 
-### Activation and directives
+The default loopback host is `http://127.0.0.1:3000`. Use `--base-url` or `TOKENWISE_BASE_URL` for a different loopback port; precedence is flag, environment, existing config, then default:
 
-Select the `tokenwise` agent (a visible Build copy with no fixed model), or prefix a prompt with a directive. A prefixed prompt opts the session in, and follow-up prompts in that session keep routing until turned off. The directive is stripped from the prompt sent to the model.
+```bash
+node bin/tokenwise.js install --base-url http://127.0.0.1:4100
+```
+
+The origin must be bare loopback (`http`/`https` on `localhost`, `127.0.0.1`, or `::1`, with no path or credentials).
+
+If OpenChamber requires login, set **one** variable in the shell running `install`:
+
+- `TOKENWISE_CLIENT_TOKEN` — client token sent as Bearer auth.
+- `TOKENWISE_COOKIE` — full `Cookie` header including cookie names (for example `name=value`; join multiple cookies with `; `).
+
+Use the client token or session cookie your instance already expects. TokenWise does not mint credentials, and these docs do not provide an unverified way to obtain one. The value is sent only to loopback during install and is never printed or stored. The OpenCode/OpenChamber server process needs the same variable for live routing. Without auth the endpoint returns 401; standalone authenticated loopback was not verified here. If you cannot supply live auth, use [snapshot handoff](#advanced-manual-configuration-optional).
+
+### Installer defaults and automation
+
+- **Pricing enrichment:** new installs enable public pricing enrichment by default (`"enrichment": true`) and make anonymous GET requests to `models.dev` and `opencode.ai` for public model prices. Nothing about you or your prompts is sent, it works offline, and `--no-enrichment` opts out. Artificial Analysis benchmarks are used only if you set `TOKENWISE_AA_KEY` yourself (only the AA key header is sent). Existing configs are not silently enrolled.
+- **Automation:** `--yes` asserts that overage/extra usage/credits are OFF for newly enabled providers. Without it, install requires a real terminal confirmation and refuses piped input. `--providers` narrows which detected providers are enabled (or names additions in managed mode), and `--yes` never widens an existing explicit `policy.subscriptions` list without `--providers`. `--json` prints machine-readable output. Install exits `0` when ready (or managed and pending its first in-OpenChamber check), `2` when installed but not currently ready, and `1` on error; no partial config is written before confirmation.
+- **Help:** run `node bin/tokenwise.js help install` for all flags.
+
+## Check, rerun, and upgrade
+
+- **Rerun:** `node bin/tokenwise.js install` is idempotent. If nothing changed it asks nothing, leaves config bytes unchanged, and still ensures registration. If a new supported subscription has fresh quota, it asks only about that newly enabled provider and preserves existing keys and subscriptions.
+- **Upgrade:** update or replace the TokenWise files, rerun `node bin/tokenwise.js install`, and reload OpenCode or restart the managed OpenChamber instance. Existing config and subscriptions are preserved, and the registered plugin copy is kept current.
+- **Check:** `node bin/tokenwise.js doctor` is read-only and never creates state or config.
+
+## Use TokenWise
+
+Select the `tokenwise` agent, or start a prompt with a directive. A prefixed prompt opts the session in, and follow-ups keep routing until you opt out. The directive is stripped before the prompt reaches the model.
 
 | Prompt | Effect |
 | --- | --- |
-| `tokenwise: <prompt>` or `tokenwise: -- <prompt>` | Route this prompt; session stays opted in |
-| `tokenwise: pin provider/model[#variant] -- <prompt>` | Pin an exact eligible route (`--` required) |
+| `tokenwise: <prompt>` or `tokenwise: -- <prompt>` | Route this prompt and keep the session opted in |
+| `tokenwise: pin provider/model[#variant] -- <prompt>` | Pin a model; add `#variant` or `#default` to pin effort too |
 | `tokenwise: auto -- <prompt>` | Clear the remembered pin and route automatically |
-| `tokenwise: off -- <prompt>` | Turn routing off for this session and send the prompt untouched |
+| `tokenwise: off -- <prompt>` | Stop routing this session and send the prompt untouched |
 
-Malformed directives fail closed before switching or sending. A manual model-picker change after a TokenWise selection is treated as a pin, not consent to overwrite it.
+Example everyday session flow:
 
-### Lead, regular, and child sessions
-
-- **Lead:** an OpenChamber lead session (`metadata.openchamber.lead`) is classified `lead`. Leads and final reviews use the lowest reserve floor (5%) so they can keep coordinating; prompt with `tokenwise:` or the `tokenwise` agent.
-- **Regular:** ordinary sessions are `regular`; activate explicitly with the `tokenwise` agent or a `tokenwise:` prompt. Directive/pin behavior is per session and persists across plugin reloads.
-- **Child:** a native OpenCode subagent launched from a managed session is opted in automatically by the `subagent` tool hook, which prefixes the child prompt with `tokenwise: pin ... --` when the tool or agent has a model pin (otherwise `tokenwise: --`). OpenChamber `ownWork`/operator-child sessions keep the model pin chosen by their owner; a conflicting explicit pin is rejected. `poolId`, `roundId`, and `workflow-agent` work (approved team/round/workflow assignments) is skipped entirely and keeps owner-managed choices.
-
-### CLI explanation, overrides, and feedback
-
-```bash
-node bin/tokenwise.js route [--config <path>] [--state-dir <dir>] [--pretty] < request.json
-node bin/tokenwise.js explain <sessionID> [--config <path>] [--state-dir <dir>]
-node bin/tokenwise.js feedback [--state-dir <dir>] < examples/feedback.json
+```text
+tokenwise: Fix the failing test in src/router.js
+tokenwise: pin opencode-go/deepseek-v4.1-flash -- Explain this stack trace
+tokenwise: auto -- Reorganize these notes
+tokenwise: off -- Write a plain commit message
 ```
 
-- `route` reads stdin JSON: `prompt`, `models` or `modelsSearch`, `usageRead`/`usage`/`snapshot`, `task` (`complexity`: `routine`/`standard`/`complex`; `role`: `lead`/`child`/`regular`), `override` (`"provider/id#variant"` or `{providerID,id,variant}`), `exclude`, `sessionID`. Exit `0` route, `2` blocked (JSON on stdout, includes `retryAt` when known), `1` sanitized error on stderr.
-- Overrides are exact catalog routes and still require a confirmed subscription, fresh quota, capability fit, and an advertised variant. They never bypass policy, and pinned routes are never auto-failed over.
-- `explain` prints the latest saved sanitized decision for a session (`status`, model, curated reasons, factors, score, `retryAt` if blocked), or `null`. Use the same config/state directory as the plugin.
-- `feedback` (alias `observe`) records explicit outcomes only: `providerID`, `id`, boolean `ok`, optional `variant`, `at`, `latencyMs`, `quality` (0–1), `cooldownUntil`, `kind`.
-- Saved state lives under `$XDG_STATE_HOME/tokenwise` (default `~/.local/state/tokenwise`), private to the user (`0700`). If the CLI reports `TokenWiseStateError` (`TOKENWISE_STATE_REPAIR`) or a private-directory error, fix permissions to user-only or remove/repair the named corrupt JSON file in the indicated `decisions`, `observations`, or `history` folder, then retry.
+Use model and variant IDs from your active OpenCode catalog; `openai` and `claude-agent` model IDs are discovered dynamically. Malformed directives fail closed before switching or sending. Changing the model picker after a TokenWise selection becomes a pin, not permission to overwrite it. Native OpenCode subagents from a managed session are opted in and keep their pins; OpenChamber `ownWork`/operator children keep owner-selected pins, and pool/round/workflow-agent assignments keep owner-managed choices.
 
-## Optional enrichment and attribution
+Inspect a session's latest saved decision (sanitized status, model, reasons, score factors, and `retryAt` when blocked, or `null`):
 
-Enrichment is off by default (`"enrichment": false`) and works offline without it. Enabling it adds network lookups:
+```bash
+node bin/tokenwise.js explain <sessionID>
+```
 
-- **models.dev** (`https://models.dev/api.json`) — list prices for non-Go providers and fallback prices for Go.
-- **OpenCode Go model metadata** (`https://opencode.ai/inference/go/v1/models`) — authoritative Go price and peak multiplier.
-- **Artificial Analysis free V2** (`https://artificialanalysis.ai/api/v2/language/models/free`) — benchmark quality, latency, and throughput when `TOKENWISE_AA_KEY` is set in the environment. Benchmark evidence is attributed as **Artificial Analysis (https://artificialanalysis.ai)** in decision reasons; follow Artificial Analysis's terms and attribution requirements when using its data.
+OpenCode 2.5.1 shows a generic API error when a prompt hook blocks; `explain` or the OpenCode server log shows the curated reason. Record optional explicit outcome feedback with `node bin/tokenwise.js feedback < examples/feedback.json` (requires `providerID`, `id`, and boolean `ok`; alias `observe`).
 
-Fetches are fixed HTTPS GETs with timeouts, size limits, redirect rejection, and no catalog/model data sent (only the AA key header). Results are cached in the TokenWise state directory: fresh for 24 hours, stale-cache fallback up to 7 days, and failures leave the trusted catalog usable.
+## Guardrails and what to expect
 
-## Thresholds and limitations
+- **Cost and provider safety:** only confirmed subscription providers qualify; credits, balances, overage, extra-usage, and pay-as-you-go windows never do. TokenWise blocks Claude when its report shows extra usage enabled, and never enables a provider that reports overage active during install. OpenAI requires ChatGPT OAuth, Claude Agent requires its Claude Code login, and Go requires its stored Go/Console connection; auth overrides, custom endpoints, and Claude account rotation are ineligible. There is no paid fallback.
+- **Freshness and reserves:** usage must be no older than 5 minutes (a hard cap; `policy.maxUsageAgeMs` can only tighten it). Reserve floors are routine/child 20%, complex 15%, lead/final review 5%, with a universal 5% base. Go windows with `windowSeconds: null` are accepted without a duration bonus and still need a future reset.
+- **Retries are tightly limited:** at most **one** guarded switch, only on the first retry (OpenCode attempt 2) after an observed HTTP refusal (`429`, `503`, `529`, or Go access `403`) on an unaccepted, unpinned primary dispatch. TokenWise never replays a sent WebSocket frame, Claude Agent SDK call, accepted HTTP response, or transport-only failure, and never retries on the same provider. A confirmed limit records a provider-wide cooldown; transport/timeout and `502`/`503`/`504`/`529` faults are failed observations without a cooldown.
+- **Blocked prompts:** missing, stale, failed, unknown, or exhausted data blocks before dispatch. Refresh usage or wait for quota recovery, then submit a new prompt. A prompt-less wake after reload/restart may continue only on the exact last approved model/variant if still selected and fresh checks pass; restored routes never fail over.
+- **Privacy and state:** state lives under `$XDG_STATE_HOME/tokenwise` (default `~/.local/state/tokenwise`) in a private `0700` user-owned directory. Saved explanations contain curated reasons, the selected model, non-sensitive score factors, and `retryAt`; credentials are never read from config JSON or written to state. Managed mode uses only OpenChamber's host-injected agent-tool endpoint and token, which are never printed or stored. Pricing enrichment is the only network metadata fetch: new installs enable it by default, `--no-enrichment` or `"enrichment": false` turns it off, and Artificial Analysis data is attributed to Artificial Analysis.
 
-- **Subscriptions/overage:** non-empty `policy.subscriptions` is mandatory; only confirmed subscription providers and non-credit quota windows count. Credit, balance, overage, extra-usage, and pay-as-you-go windows never qualify; there is no paid fallback.
-- **Freshness and reserves:** usage must be no older than 5 minutes by default (`maxUsageAgeMs`). Reserve floors: routine/child **20%**, complex **15%**, lead/final review **5%** (universal base floor 5%); all are configurable under `policy`. Go quota windows with `windowSeconds: null` are accepted; they are scored without a duration bonus and still require a future reset.
-- **Burn and ranking:** 60-minute same-window burn horizon; up to 7 days of quota history/observations; at most 3 alternatives. List price is only a comparison signal (never billing); unknown price uses a conservative prior. Observed step outcomes and latency inform reliability.
-- **Pins and owner assignments:** pins override automatic routing until `tokenwise: auto`; picker changes become pins; `ownWork`/operator-child owner pins and protected pool/round/workflow assignments are preserved. Pins never auto-failover.
-- **Failover is one guarded retry:** on a retryable quota/limit/access/unreachable error (or 429/503/529) for an unaccepted, non-pinned primary dispatch with no prior switch, TokenWise may switch once to another eligible provider and set `{ retry: true, delay: 0 }` on the first retry (attempt 2). If no eligible different provider exists, it does not switch and vetoes automatic retry; accepted responses are never replayed. There is no long-term automatic recovery.
-- **Blocked behavior:** admission blocks before switching/sending and returns `TokenWise: ...` with curated reasons and earliest `retryAt` when available. Mid-request quota loss blocks with “No request was sent. Submit a new TokenWise prompt to route again.” Pending/busy sessions, malformed directives, conflicting child pins, and standalone generation on a managed route are blocked. Submit a fresh TokenWise prompt after refreshing quota; do not bypass hooks.
-- **Competing native failover:** keep OpenChamber built-in failover (fallback model/account switching) off as described above. TokenWise's single guarded switch is the only automatic failover for managed sessions.
+## Troubleshooting
 
-## Docs and references
+- **Install cannot read quota:** start OpenChamber, confirm its port with `--base-url` or `TOKENWISE_BASE_URL`, and check which auth variable your instance expects. The server process also needs that variable for live routing. For a managed OpenChamber instance with no loopback host in this shell, use `install --managed` (or run install inside the managed process so its injected channel is detected) and enable the Agent usage tool.
+- **No supported subscription found:** sign in to a provider in OpenChamber, turn off overage/extra usage/credits, and ensure its quota is fresh. Rerun `install`; skipped providers print why they were not enabled.
+- **Confirmation required or declined:** run install in an interactive terminal, or use `--yes` only after confirming overage/extra usage/credits are OFF. Declining or a non-interactive run without `--yes` changes nothing.
+- **Managed install or doctor is pending:** enable OpenChamber's Agent usage tool (`usage.read`) in OpenChamber settings, then verify inside OpenChamber by sending a `tokenwise:` prompt. From a plain shell, managed quota cannot be checked and `doctor` exits `3`.
+- **Plugin registration path conflict:** install refuses to replace a non-TokenWise directory or unexpected entries at `$XDG_CONFIG_HOME/opencode/plugins/tokenwise`. Move or remove that directory yourself, then rerun.
+- **OpenCode returns a generic API error:** use `node bin/tokenwise.js explain <sessionID>` or the server log. Common causes are a blocked route, malformed directive, invalid attachment/skill, or missing quota; fix it and send a new prompt.
+- **Config rejected:** install never overwrites an unsafe or unparseable config. Fix file ownership/mode (`600` recommended), JSON syntax, or unsupported keys, then rerun. `quotaSource: "managed"` cannot be combined with `baseUrl`, `snapshot`, or `snapshotFile`.
+- **State repair error:** fix permissions or remove/repair the named corrupt JSON file in the indicated `decisions`, `observations`, or `history` folder, then retry.
+- **Competing failover:** leave OpenChamber fallback model empty/None, account switching off, and do not use OpenChamber Auto routing for TokenWise sessions.
+
+## Uninstall
+
+```bash
+node bin/tokenwise.js uninstall
+```
+
+This removes only the TokenWise-generated plugin copy at `$XDG_CONFIG_HOME/opencode/plugins/tokenwise` (default `~/.config/opencode/plugins/tokenwise`). Your TokenWise config, state, other plugins, `opencode.json`, project config, and OpenChamber's generated `opencode.managed.json` stay untouched. Reload OpenCode or restart the managed instance afterward. If you manually added a plugin entry elsewhere, remove that too so the plugin is not still loaded. To remove TokenWise data as well, delete your TokenWise config (`~/.config/tokenwise`) and state (`~/.local/state/tokenwise`), respecting any XDG or `TOKENWISE_CONFIG` overrides you used.
+
+## Advanced manual configuration (optional)
+
+Use `install` for normal setup. These manual steps are an alternative for advanced users; **do not combine a manual `plugins[]` entry with installer-managed registration**, or OpenCode may load TokenWise twice. The installer already registers its own copy under OpenCode's plugins directory and does not edit `opencode.json`.
+
+- **Manual plugin entry:** in OpenCode 2.5.1, add the absolute **directory** path (not a file) to the existing `plugins` array in your user or project config, for example `~/.config/opencode/opencode.json` or `opencode.json`. For OpenChamber managed instances, use your user/project config, never the regenerated `opencode.managed.json`, and ensure the OpenCode process can read the path.
+- **Manual TokenWise config:** create the private config file (mode `600`) with only `stateDir`, `policy`, `baseUrl`, `snapshot`, `snapshotFile`, `quotaSource`, or `enrichment`. Minimal one-provider example: `{ "policy": { "subscriptions": ["openai"] }, "baseUrl": "http://127.0.0.1:3000", "enrichment": true }`. `policy.subscriptions` may contain only confirmed IDs from `openai`, `claude-agent`, `opencode-go`; an empty list blocks routing. For managed OpenChamber, use `{ "quotaSource": "managed", "policy": { "subscriptions": ["openai"] } }` and enable OpenChamber's Agent usage tool (`usage.read`). `quotaSource` may only be `"managed"` and cannot be combined with `baseUrl`, `snapshot`, or `snapshotFile`. Credentials never go in this JSON.
+- **Snapshot handoff:** instead of live loopback, set `snapshotFile` to an absolute JSON path (max 2 MiB, reread each route) or inline `snapshot`. Obtain the JSON from OpenChamber's agent `usage.read` tool after enabling that tool in OpenChamber settings. Accepted shapes are a `usage.read` v1 envelope, `{ "providers": [...] }`, or a provider array; data older than 5 minutes, timestamped in the future, failed, or past a required quota reset blocks routing. Snapshot config takes priority over `baseUrl`, and `install` rejects `--base-url` when a snapshot is configured.
+- **Dry-run CLI:** `node bin/tokenwise.js route --demo --pretty` demonstrates routing offline with synthetic quotas; `node examples/make-request.mjs` generates fresh sample requests. See [examples](examples/README.md) and [the OpenChamber bridge notes](examples/openchamber-bridge.md).
+
+## Documentation
 
 - [Architecture and source evidence](docs/architecture.md)
-- [Handover, verified checkpoint, and overnight recovery playbook](docs/handover.md)
-- [Synthetic examples](examples/README.md) and [OpenChamber bridge notes](examples/openchamber-bridge.md)
-- OpenChamber: <https://github.com/openchamber/openchamber> · OpenCode: <https://github.com/anomalyco/opencode> / <https://opencode.ai/docs/>
-- models.dev: <https://models.dev/> · Artificial Analysis: <https://artificialanalysis.ai>
+- [Handover and recovery playbook](docs/handover.md)
+- [Examples](examples/README.md) and [OpenChamber bridge notes](examples/openchamber-bridge.md)
+- [Contributing and development workflow](CONTRIBUTING.md)

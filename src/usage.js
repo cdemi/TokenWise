@@ -1,7 +1,6 @@
 const PROVIDER_IDS = Object.freeze(['codex', 'claude', 'opencode-go']);
 const PROVIDER_ID_SET = new Set(PROVIDER_IDS);
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
-const NON_PERCENT_WINDOWS = new Set(['credits_balance', 'extra_usage']);
 const REQUEST_TIMEOUT_MS = 5_000;
 
 /**
@@ -105,7 +104,14 @@ function validPercent(value) {
   return number !== null && number >= 0 && number <= 100 ? number : null;
 }
 
-function normalizeWindow(key, raw) {
+export function isBillingWindow(providerId, key, window) {
+  const billing = /billing|credit|balance|overage|extra.?usage|pay.?as.?you.?go/i;
+  // OpenChamber calls a Codex USD spend-control window "usage".
+  return (providerId === 'codex' && key === 'usage') || billing.test(key)
+    || (typeof window?.kind === 'string' && billing.test(window.kind));
+}
+
+function normalizeWindow(providerId, key, raw) {
   if (!isRecord(raw)) return null;
   const has = (name) => Object.prototype.hasOwnProperty.call(raw, name);
   if (!['remainingPercent', 'usedPercent', 'resetAt', 'windowSeconds'].some(has)) return null;
@@ -121,7 +127,10 @@ function normalizeWindow(key, raw) {
     if (usedPercent === null) return null;
   }
   if (remainingPercent === null && usedPercent !== null) remainingPercent = 100 - usedPercent;
-  if (remainingPercent === null && !NON_PERCENT_WINDOWS.has(key)) return null;
+  if (remainingPercent === null && !isBillingWindow(providerId, key, raw)) return null;
+  if (remainingPercent !== null && usedPercent !== null) {
+    remainingPercent = Math.min(remainingPercent, 100 - usedPercent);
+  }
 
   let resetAt = null;
   if (has('resetAt') && raw.resetAt !== null && raw.resetAt !== undefined && raw.resetAt !== 0) {
@@ -133,15 +142,17 @@ function normalizeWindow(key, raw) {
     windowSeconds = finiteNumber(raw.windowSeconds);
     if (windowSeconds === null || windowSeconds < 0) return null;
   }
-  return { remainingPercent, resetAt, windowSeconds };
+  // Keep the billing classification even when only the source kind identified it.
+  return { remainingPercent, resetAt, windowSeconds,
+    ...(isBillingWindow(providerId, key, raw) && !isBillingWindow(providerId, key) ? { kind: 'billing' } : {}) };
 }
 
-function normalizeWindows(raw, allowEmpty = false) {
+function normalizeWindows(providerId, raw, allowEmpty = false) {
   if (!isRecord(raw)) return null;
   const entries = [];
   for (const [key, value] of Object.entries(raw)) {
     if (key === '') return null;
-    const window = normalizeWindow(key, value);
+    const window = normalizeWindow(providerId, key, value);
     if (window === null) return null;
     entries.push([key, window]);
   }
@@ -149,10 +160,10 @@ function normalizeWindows(raw, allowEmpty = false) {
   return Object.fromEntries(entries);
 }
 
-function normalizeUsage(raw) {
+function normalizeUsage(providerId, raw) {
   if (!isRecord(raw)) return null;
   // Provider-wide windows may be explicitly empty for a model-only quota.
-  const windows = normalizeWindows(raw.windows, true);
+  const windows = normalizeWindows(providerId, raw.windows, true);
   if (windows === null) return null;
   let models = null;
   if (raw.models !== undefined) {
@@ -160,7 +171,7 @@ function normalizeUsage(raw) {
     const entries = [];
     for (const [modelId, entry] of Object.entries(raw.models)) {
       if (modelId === '' || !isRecord(entry)) return null;
-      const modelWindows = normalizeWindows(entry.windows);
+      const modelWindows = normalizeWindows(providerId, entry.windows);
       if (modelWindows === null) return null;
       entries.push([modelId, { windows: modelWindows }]);
     }
@@ -176,6 +187,19 @@ function isFresh(fetchedAt, nowMs) {
   return fetchedAt !== null && fetchedAt > 0 && fetchedAt <= nowMs && nowMs - fetchedAt <= MAX_USAGE_AGE_MS;
 }
 
+function sampleTimestamp(raw, providerId, fetchedAt) {
+  if (fetchedAt === null || providerId !== 'claude') return fetchedAt;
+  // OpenChamber 2.10.2 gives Claude's cached quota a new fetchedAt during
+  // provider cooldown but reuses the countdown calculated with the sample.
+  const groups = [raw.usage?.windows, ...Object.values(raw.usage?.models ?? {}).map(model => model?.windows)];
+  return groups.flatMap(windows => Object.values(windows ?? {})).reduce((earliest, window) => {
+    const resetAt = finiteNumber(window?.resetAt);
+    const countdown = window?.resetAfterSeconds;
+    return resetAt === null || !Number.isSafeInteger(countdown) || countdown < 0
+      ? earliest : Math.min(earliest, resetAt - countdown * 1_000);
+  }, fetchedAt);
+}
+
 function normalizeRecord(raw, nowMs, expectedProviderId) {
   if (!isRecord(raw)) return null;
   const providerId = raw.providerId === undefined ? expectedProviderId : raw.providerId;
@@ -184,14 +208,18 @@ function normalizeRecord(raw, nowMs, expectedProviderId) {
 
   const configured = raw.configured === true;
   const rawFetchedAt = finiteNumber(raw.fetchedAt);
-  const validFetchedAt = rawFetchedAt !== null && rawFetchedAt > 0 ? rawFetchedAt : null;
+  const validFetchedAt = rawFetchedAt !== null && rawFetchedAt > 0
+    ? (rawFetchedAt <= nowMs ? sampleTimestamp(raw, providerId, rawFetchedAt) : rawFetchedAt) : null;
   const fetchedAt = validFetchedAt ?? nowMs;
-  let ok = raw.ok === true && configured;
+  const mismatchedAccount = (providerId === 'codex' && raw.accountSource === 'codex-cli')
+    || (providerId === 'claude' && (raw.accountSource === 'claude-env'
+      || (/^[a-f0-9]{16}$/.test(raw.selection ?? '') && raw.accountSource !== 'claude-code')));
+  let ok = raw.ok === true && configured && !mismatchedAccount;
   let usage = null;
   if (ok) {
     if (!isFresh(validFetchedAt, nowMs)) ok = false;
     else {
-      usage = normalizeUsage(raw.usage);
+      usage = normalizeUsage(providerId, raw.usage);
       if (usage === null) ok = false;
     }
   }
@@ -254,7 +282,7 @@ function readSnapshot(snapshot, nowMs) {
     });
 }
 
-async function readLiveUsage({ baseUrl, headers, fetchImpl, now }) {
+async function readLiveUsage({ baseUrl, headers, fetchImpl, now, only }) {
   const base = loopbackBaseUrl(baseUrl);
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
   const requestHeadersValue = requestHeaders(headers);
@@ -267,7 +295,9 @@ async function readLiveUsage({ baseUrl, headers, fetchImpl, now }) {
     return PROVIDER_IDS.map((providerId) => failureRecord(providerId, false, failedAt));
   }
 
-  const relevant = PROVIDER_IDS.filter((providerId) => configured.has(providerId));
+  // The configured list is always re-read; `only` limits upstream meter reads.
+  const relevant = PROVIDER_IDS.filter((providerId) => configured.has(providerId)
+    && (!Array.isArray(only) || only.includes(providerId)));
   return Promise.all(relevant.map(async (providerId) => {
     const body = await fetchJson(new URL(`/api/quota/${encodeURIComponent(providerId)}`, base), requestHeadersValue, fetchImpl);
     const nowMs = clockNow(now);
@@ -282,9 +312,10 @@ export async function readUsage({
   fetchImpl = globalThis.fetch,
   now = Date.now,
   snapshot,
+  only,
 } = {}) {
   if (snapshot !== undefined && snapshot !== null) {
     return readSnapshot(snapshot, clockNow(now));
   }
-  return readLiveUsage({ baseUrl, headers, fetchImpl, now });
+  return readLiveUsage({ baseUrl, headers, fetchImpl, now, only });
 }

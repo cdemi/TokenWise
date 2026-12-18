@@ -1,9 +1,21 @@
+import { safeReasons } from './router.js';
+
 const AGENT = 'tokenwise';
 const PREFIX = 'tokenwise:';
 const CHILD_HEADER = 'You are a subagent spawned by another session.\n';
-const DEFAULT_COOLDOWN_MS = 60_000;
 const UNKNOWN_QUOTA_COOLDOWN_MS = 120_000;
 const MAX_TRACKED_SESSIONS = 256;
+// Usage readings are reused only while fresh and before their reset; the
+// router caps reuse at 60 seconds. Admission reads more often than dispatch.
+const ADMISSION_USAGE_REUSE_MS = 15_000;
+const DISPATCH_USAGE_REUSE_MS = 60_000;
+const RESTORABLE_KINDS = new Set(['primary', 'compaction']);
+// OpenCode runs prompt hooks before it validates attachments and skills and
+// admits the message to the inbox. A ticket is used only after that admission
+// is observed; the first dispatch waits briefly for the event.
+const ADMISSION_PROOF_WAIT_MS = 5_000;
+const ROLES = new Set(['lead', 'child', 'regular']);
+const COMPLEXITIES = new Set(['routine', 'standard', 'complex']);
 const TERMINAL_EVENTS = [
   'session.execution.succeeded',
   'session.execution.failed',
@@ -11,9 +23,11 @@ const TERMINAL_EVENTS = [
 ];
 const EVENTS = [
   'session.step.started',
-  'session.step.streamed',
+  'session.step.first-token',
   'session.step.ended',
   'session.step.failed',
+  'session.inbox.enqueued',
+  'session.inbox.delivered',
   'session.inbox.cancelled',
   'session.deleted',
   ...TERMINAL_EVENTS,
@@ -43,9 +57,42 @@ function honorsPin(model, pin) {
   return modelKey(model) === modelKey(pin) && (!pin.variant || sameModel(model, pin));
 }
 
+const exactPin = model => ({ ...model, variant: model.variant ?? 'default' });
+
+function roleOf(session, chamber) {
+  const ownedChild = chamber?.kind === 'operator-child' || Boolean(chamber?.remoteOwner);
+  return session.parentID || chamber?.parentID || ownedChild ? 'child' : chamber?.lead ? 'lead' : 'regular';
+}
+
+// Persisted proof of the last exact route TokenWise approved and switched to.
+// Admission clears it before routing, so a blocked or cancelled prompt never
+// leaves one behind. Anything malformed or inconsistent is not restorable.
+function approvedRoute(mode, at) {
+  const approved = mode?.approved;
+  if (mode?.active !== true || approved === null || typeof approved !== 'object') return undefined;
+  const model = modelRef(approved.model);
+  const task = approved.task;
+  if (!model || !/^[^/\s#]+$/.test(model.providerID) || !/^[^\s#]+$/.test(model.id)
+    || (model.variant !== undefined && !/^[^\s#]+$/.test(model.variant))
+    || !sameModel(model, modelRef(mode.lastModel))
+    || !Number.isFinite(approved.at) || approved.at < 0 || approved.at > at
+    || task === null || typeof task !== 'object' || !ROLES.has(task.role)
+    || (task.complexity !== undefined && !COMPLEXITIES.has(task.complexity))) return undefined;
+  return {
+    model,
+    messageID: typeof approved.messageID === 'string' ? approved.messageID : undefined,
+    task: {
+      ...(task.complexity ? { complexity: task.complexity } : {}),
+      ...Object.fromEntries(['finalReview', 'image', 'tools', 'reasoning'].filter(name => task[name] === true)
+        .map(name => [name, true])),
+      ...(Number.isFinite(task.context) && task.context > 0 ? { context: task.context } : {}),
+    },
+  };
+}
+
 function parseRef(value) {
   const match = /^([^/\s#]+)\/([^\s#]+)(?:#([^\s#]+))?$/.exec(value);
-  return match && modelRef({ providerID: match[1], id: match[2], variant: match[3] });
+  return match && { providerID: match[1], id: match[2], ...(match[3] ? { variant: match[3] } : {}) };
 }
 
 function promptDirective(text) {
@@ -93,32 +140,46 @@ function applyDirective(prompt, directive) {
 }
 
 function decisionError(decision, recovery) {
-  const reasons = decision?.reasons?.slice(0, 3).join(' ');
+  const reasons = decision && safeReasons(decision).slice(0, 3).join(' ');
   const retryAt = decision?.retryAt;
   const retry = Number.isFinite(retryAt) && Math.abs(retryAt) <= 8.64e15
     ? ` Earliest reported reset: ${new Date(retryAt).toISOString()}.` : '';
   return blocked((reasons || 'No eligible subscription model.') + retry + (recovery ? ` ${recovery}` : ''));
 }
 
-function retryableFailure(error) {
+// Confirmed provider quota, rate or access refusals: these cool the provider
+// down for every session. Local transport, timeout and server faults are
+// recorded as failed observations only, so one session's network error does
+// not block other sessions' turns.
+function limitFailure(error) {
   const { type, status } = error;
   return [
     'provider.quota', 'provider.rate-limit', 'provider.chatgpt-limit', 'provider.chatgpt-workspace-limit',
     'provider.go-limit', 'provider.go-access', 'provider.free-limit', 'provider.budget-limit',
-    'provider.model-budget-limit', 'provider.unreachable', 'provider.timeout', 'provider.internal',
-  ].includes(type) || [429, 502, 503, 504, 529].includes(status);
+    'provider.model-budget-limit',
+  ].includes(type) || status === 429;
+}
+
+function transientFailure(error) {
+  return ['provider.transport', 'provider.timeout', 'provider.internal'].includes(error.type)
+    || [502, 503, 504, 529].includes(error.status);
 }
 
 function safeToSwitch(error, dispatch) {
-  if (dispatch?.kind !== 'primary' || dispatch.accepted) return false;
-  return /^provider\.(?:quota|.*-limit|go-access|unreachable)$/.test(error.type)
-    || [429, 503, 529].includes(error.status);
+  // SDK adapters and streams may surface a limit after processing the request.
+  // A retry error alone does not establish that the original was refused.
+  return dispatch?.kind === 'primary' && !dispatch.accepted && !dispatch.sentWebSocket
+    && dispatch.model.providerID !== 'claude-agent' && dispatch.refused === error.status
+    && ([429, 503, 529].includes(error.status) || error.status === 403 && error.type === 'provider.go-access');
 }
 
-export async function installHooks(ctx, { getRouter, listModels, now = Date.now }) {
+export async function installHooks(ctx, {
+  getRouter, listModels, now = Date.now, admissionWaitMs = ADMISSION_PROOF_WAIT_MS,
+}) {
   const registrations = [];
   const admission = new Map();
   const managed = new Map();
+  const restoring = new Map();
   const steps = new Map();
   const controller = new AbortController();
   const session = async sessionID => {
@@ -127,19 +188,20 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
   };
   const saved = sessionID => ctx.storage.get(key(sessionID));
 
-  async function pick({ sessionID, prompt, task, override, exclude, excludeProvider }, explain = true, admission = false) {
+  async function pick({ sessionID, prompt, task, override, exclude, excludeProvider }, { admission = false, checkOnly = false } = {}) {
+    const usageReuseMs = checkOnly ? DISPATCH_USAGE_REUSE_MS : admission ? ADMISSION_USAGE_REUSE_MS : undefined;
     try {
-      const router = await getRouter({ admission });
+      const router = await getRouter({ refresh: admission || checkOnly || excludeProvider !== undefined });
       const models = await listModels();
       const providers = [...new Set(models.map(model => model.provider))];
-      const unavailable = new Set(await Promise.all(providers.map(async provider =>
-        provider === excludeProvider || await ctx.storage.get(`cooldown/${provider}`) > now() ? provider : null,
+      const providerCooldowns = Object.fromEntries(await Promise.all(providers.map(async provider =>
+        [provider, await ctx.storage.get(`cooldown/${provider}`)],
       )));
       return await router.route({
-        prompt, task, override, models,
-        exclude: [...exclude, ...models.filter(model => unavailable.has(model.provider))
+        prompt, task, override, models, providerCooldowns,
+        exclude: [...exclude, ...models.filter(model => model.provider === excludeProvider)
           .map(({ provider, id }) => `${provider}/${id}`)],
-        ...(explain ? { sessionID } : {}),
+        sessionID, checkOnly, ...(usageReuseMs ? { usageReuseMs } : {}),
       });
     } catch {
       throw blocked('routing data is unavailable. Check the TokenWise configuration and quota source.');
@@ -152,6 +214,18 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
     } catch {
       throw blocked('could not save session routing state.');
     }
+  }
+
+  // A parent is opted in by persisted state or, before its first prompt, by
+  // the tokenwise agent; an explicit off and protected work never cascade.
+  async function parentOptedIn(parentID) {
+    const mode = await saved(parentID);
+    if (mode?.active === false) return false;
+    const parent = await session(parentID).catch(() => undefined);
+    // An unreadable parent cannot clear a persisted opt-in.
+    if (!parent) return mode?.active === true;
+    if (protectedWork(openChamber(parent))) return false;
+    return mode?.active === true || parent.agent === AGENT;
   }
 
   function remember(sessionID, entry) {
@@ -180,7 +254,17 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
 
       const directive = promptDirective(text);
       const mode = await saved(sessionID);
-      const routed = request.routed || (mode?.active ?? info.agent === AGENT);
+      const ownerID = chamber?.kind === 'operator-child' ? chamber.parentID : undefined;
+      const delegated = typeof ownerID === 'string' && ownerID !== sessionID
+        && ownerID === event.metadata?.openchamber?.promptedBy?.sessionID
+        && (await saved(ownerID))?.active === true;
+      // A child created outside the subagent tool (for example a command
+      // subtask) inherits the opt-in of its managed parent and keeps the model
+      // it was created with as an exact pin.
+      const ownedChild = chamber?.kind === 'operator-child' || Boolean(chamber?.remoteOwner);
+      const inherited = mode === undefined && !explicit && !ownedChild && typeof info.parentID === 'string'
+        && info.parentID !== sessionID && await parentOptedIn(info.parentID);
+      const routed = request.routed || (mode?.active ?? (info.agent === AGENT || delegated || inherited));
       if (earlier && (earlier.routed || routed)) throw blocked('another prompt is being admitted for this session.');
       if (!routed) return;
       request.routed = true;
@@ -189,7 +273,8 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
       if (protectedWork(openChamber(latest))) return;
       const { idle, busy } = latest.time ?? {};
       if ((busy !== undefined && (idle === undefined || busy > idle))
-        || (current?.pending && current.idle === idle)) {
+        || (current?.pending && current.idle === idle
+          && (current.admitted || now() - current.admittedAt < admissionWaitMs))) {
         throw blocked('wait for the previous prompt to finish or cancel it before submitting another.');
       }
 
@@ -210,15 +295,15 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
       // TokenWise selection is a pin, not consent to silently overwrite it.
       const selected = modelRef(latest.model);
       const manuallyChanged = mode?.lastModel && selected && !sameModel(mode.lastModel, selected);
-      const ownedChild = chamber?.kind === 'operator-child' || Boolean(chamber?.remoteOwner);
-      const ownedPin = ownedChild && selected && (!mode?.lastModel || mode.override || manuallyChanged) ? selected : undefined;
+      const ownedPin = (ownedChild || inherited) && selected && (!mode?.lastModel || mode.override || manuallyChanged)
+        ? exactPin(selected) : undefined;
       if (ownedPin && directive.override && !honorsPin(ownedPin, directive.override)) {
         throw blocked('the requested pin conflicts with the model selected for this OpenChamber child.');
       }
-      const rememberedPin = manuallyChanged ? selected : mode?.override;
+      const rememberedPin = manuallyChanged ? exactPin(selected) : mode?.override;
       const override = ownedPin ?? directive.override ?? (directive.auto ? undefined : rememberedPin);
       const task = {
-        role: latest.parentID || chamber?.parentID || ownedChild ? 'child' : chamber?.lead ? 'lead' : 'regular',
+        role: roleOf(latest, chamber),
         ...(event.prompt.files?.some(file => file.mime?.startsWith('image/')
           || /^(?:data:image\/|media:)/i.test(file.uri ?? '')
           || /\.(?:avif|gif|jpe?g|png|svg|webp)(?:[?#]|$)/i.test(file.uri ?? '')) ? { image: true } : {}),
@@ -228,14 +313,17 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
         ...(override ? { override } : {}) };
       await persist(sessionID, activeMode);
       managed.delete(sessionID);
-      const decision = await pick(input, true, true);
+      const decision = await pick(input, { admission: true });
       const model = modelRef(decision?.model);
       if (decision?.status !== 'route' || !model
         || (override && !honorsPin(model, override))) throw decisionError(decision);
       await switchSelection(sessionID, latest, model);
       await persist(sessionID, { ...activeMode, lastModel: model });
+      // The approval becomes usable and restorable only once OpenCode admits
+      // this message to the inbox (see observeEvent).
       remember(sessionID, {
         model, pending: true, messageID, idle, admittedAt: now(), switched: false,
+        admitted: false, admission: Promise.withResolvers(),
         input: { ...input, prompt: '', task: decision.task ?? task },
         failedModels: new Set(),
       });
@@ -270,23 +358,74 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
       if (!ticket.model || !sameModel(ticket.model, model)) {
         throw blocked('the model request does not match the approved session route.');
       }
+      if (!ticket.admitted) {
+        let timer;
+        await Promise.race([ticket.admission.promise, new Promise(resolve => {
+          timer = setTimeout(resolve, admissionWaitMs);
+          timer.unref?.();
+        })]).finally(() => clearTimeout(timer));
+        if (!ticket.admitted) {
+          if (managed.get(sessionID) === ticket) managed.delete(sessionID);
+          throw blocked('the routed prompt was not admitted by OpenCode. Submit a new TokenWise prompt.');
+        }
+      }
       return ticket;
     }
     const mode = await saved(sessionID);
     if (!(mode?.active ?? agent === AGENT)) return;
-    if (protectedWork(openChamber(await session(sessionID)))) return;
+    const info = await session(sessionID);
+    if (protectedWork(openChamber(info))) return;
+    const restored = await restore(event, mode, info);
+    if (restored) return restored;
     throw blocked('there is no current approved route. Submit a new TokenWise prompt.');
+  }
+
+  // A wake (for example a background result) starts a turn without a prompt
+  // hook. After a plugin reload or ticket eviction, the turn may continue only
+  // on the exact persisted approved route, the current session selection, and
+  // a fresh catalog, policy and quota check. Failover stays off for it.
+  function restore(event, mode, info) {
+    const { sessionID } = event;
+    if (!RESTORABLE_KINDS.has(event.kind) || admission.has(sessionID)) return undefined;
+    const approved = approvedRoute(mode, now());
+    if (!approved || !sameModel(approved.model, event.model) || !sameModel(approved.model, info.model)) return undefined;
+    if (!restoring.has(sessionID)) {
+      restoring.set(sessionID, (async () => {
+        const task = { ...approved.task, role: roleOf(info, openChamber(info)) };
+        const input = { sessionID, prompt: '', task, override: exactPin(approved.model), exclude: [] };
+        const decision = await pick(input, { admission: true });
+        if (decision?.status !== 'route' || !sameModel(decision.model, approved.model)) {
+          throw decisionError(decision, 'Submit a new TokenWise prompt to route again.');
+        }
+        const latest = await session(sessionID);
+        const current = await saved(sessionID);
+        if (admission.has(sessionID) || managed.has(sessionID) || protectedWork(openChamber(latest))
+          || !sameModel(latest.model, approved.model) || !sameModel(approvedRoute(current, now())?.model, approved.model)) {
+          throw blocked('the approved route changed while restoring it. Submit a new TokenWise prompt.');
+        }
+        const ticket = {
+          model: approved.model, pending: true, messageID: undefined, idle: latest.time?.idle,
+          admittedAt: now(), switched: true, restored: true, admitted: true,
+          input: { ...input, override: current.override, task: decision.task ?? task },
+          failedModels: new Set(),
+        };
+        remember(sessionID, ticket);
+        return ticket;
+      })().finally(() => restoring.delete(sessionID)));
+    }
+    return restoring.get(sessionID);
   }
 
   async function ensureRequest(event) {
     const ticket = await gate(event);
     if (!ticket || event.kind === 'title') return;
     if (event.kind === 'generate') throw blocked('standalone generation is outside the approved session route.');
+    ticket.dispatch = undefined;
     const recovery = 'No request was sent. Submit a new TokenWise prompt to route again.';
     let decision;
     try {
       // Re-check quota before every dispatch and persist the blocked result.
-      decision = await pick({ ...ticket.input, override: ticket.model }, true);
+      decision = await pick({ ...ticket.input, override: exactPin(ticket.model) }, { checkOnly: true });
     } catch (error) {
       const detail = error?.message?.startsWith('TokenWise: ') ? error.message.slice('TokenWise: '.length) : undefined;
       throw detail ? blocked(`${detail} ${recovery}`) : error;
@@ -306,6 +445,12 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
     const dispatch = managed.get(event.sessionID)?.dispatch;
     if (dispatch?.kind !== event.kind || !sameModel(dispatch?.model, event.model)) return;
     if (!event.response || event.response.ok) dispatch.accepted = true;
+    else dispatch.refused = event.response.status;
+  }
+
+  function sentWebSocket(event) {
+    const dispatch = managed.get(event.sessionID)?.dispatch;
+    if (dispatch?.kind === event.kind && sameModel(dispatch.model, event.model)) dispatch.sentWebSocket = true;
   }
 
   async function retry(event) {
@@ -313,13 +458,13 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
     const entry = managed.get(sessionID);
     if (!entry || !sameModel(model, entry.model)) return;
     event.decision = { retry: false };
-    const failover = retryableFailure(error);
+    const confirmedLimit = limitFailure(error);
+    const failover = confirmedLimit || transientFailure(error);
     const at = now();
     const suggestedDelay = error.retryAfterMs;
-    const quotaFailure = error.status === 429 || /quota|limit|access/.test(error.type);
-    const cooldownUntil = failover
-      ? at + Math.max(1000, Number.isFinite(suggestedDelay) ? suggestedDelay
-        : quotaFailure ? UNKNOWN_QUOTA_COOLDOWN_MS : DEFAULT_COOLDOWN_MS)
+    const cooldownUntil = confirmedLimit
+      ? at + Math.max(1000, Number.isFinite(suggestedDelay) && suggestedDelay >= 0
+        && suggestedDelay <= 8.64e15 - at ? suggestedDelay : UNKNOWN_QUOTA_COOLDOWN_MS)
       : undefined;
     entry.failedModels.add(modelKey(model));
     const dispatch = entry.dispatch && sameModel(entry.dispatch.model, model) ? entry.dispatch : undefined;
@@ -337,7 +482,7 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
       // Auxiliary requests share the retry hook. Only a primary model
       // dispatch may switch. The 2.5.1 runner reports its first retry as
       // attempt 2 even though the conceptual initial dispatch is attempt 1.
-      if (!failover || entry.input.override || entry.switched || event.attempt > 2
+      if (!failover || entry.input.override || entry.switched || event.attempt !== 2
         || !safeToSwitch(error, dispatch)) return;
       const before = await session(sessionID);
       if (protectedWork(openChamber(before)) || !sameModel(before.model, model)) return;
@@ -348,7 +493,10 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
       if (decision?.status !== 'route' || !replacement || replacement.providerID === model.providerID) return;
       // Veto retries until the freshly checked cross-provider selection sticks.
       await switchSelection(sessionID, before, replacement);
-      await persist(sessionID, { active: true, lastModel: replacement });
+      await persist(sessionID, {
+        active: true, lastModel: replacement,
+        approved: { model: replacement, task: entry.input.task, messageID: entry.messageID, at: now() },
+      });
       entry.model = replacement;
       entry.switched = true;
       event.decision = { retry: true, delay: 0 };
@@ -377,8 +525,8 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
     }
     const response = await ctx.agent.get({ agentID: input.agent });
     const agent = response?.data ?? response;
-    const pinned = input.model || (agent?.model && modelKey(agent.model) +
-      (agent.model.variant && agent.model.variant !== 'default' ? `#${agent.model.variant}` : ''));
+    const pinned = input.model ? (input.model.includes('#') ? input.model : `${input.model}#default`)
+      : agent?.model && `${modelKey(agent.model)}#${agent.model.variant ?? 'default'}`;
     // The native tool still performs its own permission, lineage and model
     // validation. Only the child prompt opts in; the tool's pin is untouched.
     event.input = {
@@ -396,16 +544,37 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
       await ctx.storage.remove(key(sessionID));
       return;
     }
+    if (event.type === 'session.inbox.enqueued' || event.type === 'session.inbox.delivered') {
+      if (!entry || entry.admitted || entry.messageID === undefined || entry.messageID !== event.data.inboxID) return;
+      entry.admitted = true;
+      entry.admission.resolve();
+      const mode = await saved(sessionID);
+      if (managed.get(sessionID) === entry && mode?.active === true && sameModel(mode.lastModel, entry.model)) {
+        await ctx.storage.set(key(sessionID), {
+          ...mode, approved: { model: entry.model, task: entry.input.task, messageID: entry.messageID, at: now() },
+        });
+      }
+      return;
+    }
+    if (event.type === 'session.inbox.cancelled') {
+      if (entry?.messageID === event.data.inboxID) managed.delete(sessionID);
+      // A cancelled prompt never ran, so its approval must not be restorable.
+      const mode = await saved(sessionID);
+      if (typeof event.data.inboxID === 'string' && mode?.approved?.messageID === event.data.inboxID) {
+        const { approved: _cancelled, ...rest } = mode;
+        await ctx.storage.set(key(sessionID), rest);
+      }
+      return;
+    }
     if (!entry) return;
     if (TERMINAL_EVENTS.includes(event.type)) {
       // Timestamp comparisons in admission are the fallback when the bus
       // hasn't delivered this notification yet.
-      if (event.created >= entry.admittedAt) entry.pending = false;
+      if (event.created >= entry.admittedAt) {
+        entry.pending = false;
+        entry.dispatch = undefined;
+      }
       steps.delete(sessionID);
-      return;
-    }
-    if (event.type === 'session.inbox.cancelled') {
-      if (entry.messageID === event.data.inboxID) managed.delete(sessionID);
       return;
     }
     if (event.type === 'session.step.started') {
@@ -416,10 +585,11 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
     }
     const step = steps.get(sessionID);
     if (!step || step.id !== assistantMessageID) return;
-    if (event.type === 'session.step.streamed') {
-      step.streamed = event.created;
+    if (event.type === 'session.step.first-token') {
+      step.firstToken = event.created;
       return;
     }
+    if (event.type !== 'session.step.ended' && event.type !== 'session.step.failed') return;
     steps.delete(sessionID);
     if (event.data.error?.type === 'aborted'
       || event.type === 'session.step.failed' && entry.failedModels.has(modelKey(step.model))) return;
@@ -428,7 +598,7 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
       ...modelRef(step.model),
       at: event.created,
       ok: event.type === 'session.step.ended',
-      latencyMs: Math.max(0, (step.streamed ?? event.created) - step.started),
+      latencyMs: Math.max(0, (step.firstToken ?? event.created) - step.started),
       ...(event.data.error?.type ? { kind: event.data.error.type } : {}),
     });
   }
@@ -440,6 +610,7 @@ export async function installHooks(ctx, { getRouter, listModels, now = Date.now 
     await register('session', 'experimental.model.resolve', async event => { await gate(event); });
     await register('session', 'model.request', ensureRequest);
     await register('session', 'http.response', accepted);
+    await register('session', 'experimental.ws.send', sentWebSocket);
     await register('session', 'experimental.ws.receive', accepted);
     await register('session', 'retry', retry);
     await register('tool', 'execute.before', beforeTool);

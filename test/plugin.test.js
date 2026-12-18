@@ -13,6 +13,7 @@ const models = [
   { provider: second.providerID, id: second.id },
 ];
 const route = model => ({ status: 'route', model, reasons: ['eligible'] });
+const quotaUnavailable = { status: 'blocked', reasons: ['Subscription usage is unavailable or unconfigured.'] };
 
 async function fixture(t, options = {}) {
   const hooks = { session: new Map(), tool: new Map() };
@@ -76,10 +77,14 @@ async function fixture(t, options = {}) {
           capabilities: { tools: true, input: ['text'], output: ['text'] } },
       ] }),
     },
-    provider: { list: async () => ({ data: [{ id: first.providerID }, { id: second.providerID }] }) },
-    integration: { list: async () => ({ data: [{ id: 'openai', connections: [{
-      type: 'credential', method: 'oauth', status: { status: 'connected' },
-    }] }] }) },
+    provider: { list: async () => ({ data: [
+      { id: first.providerID, package: '@opencode/ai/providers/openai/responses' },
+      { id: second.providerID, package: 'aisdk:@opencode/claude-agent' },
+    ] }) },
+    integration: { list: async () => ({ data: [
+      { id: 'openai', connections: [{ type: 'credential', method: 'oauth' }] },
+      { id: 'claude-agent', connections: [{ type: 'credential', method: 'external' }] },
+    ] }) },
     event: {
       async *subscribe({ signal }) {
         eventSignal = signal;
@@ -99,6 +104,7 @@ async function fixture(t, options = {}) {
     : await installHooks(ctx, {
       listModels: async () => models,
       now: () => time,
+      ...(options.admissionWaitMs ? { admissionWaitMs: options.admissionWaitMs } : {}),
       getRouter: async () => ({
         route: async input => {
           requests.push(structuredClone(input));
@@ -106,30 +112,34 @@ async function fixture(t, options = {}) {
           const model = input.override ?? [first, second].find(candidate =>
             !input.exclude.includes(`${candidate.providerID}/${candidate.id}`));
           return model && !input.exclude.includes(`${model.providerID}/${model.id}`)
-            ? route(model) : { status: 'blocked', reasons: ['quota unavailable'] };
+             ? route(model) : quotaUnavailable;
         },
         observe: async result => { observations.push(result); },
       }),
     });
   t.after(cleanup);
+  async function emitEvent(type, data = {}, created = ++time) {
+    await new Promise(resolve => eventReader.resolve({
+      event: { type, data: { sessionID: 's', ...data }, created },
+      done: resolve,
+    }));
+  }
   return {
     hooks, sessions, agents, requests, observations, selections, durable, cleanup,
     signal: eventSignal,
     setTime: value => { time = value; },
-    async prompt(text, sessionID = 's', extra = {}) {
+    // Like OpenCode, admit the message to the inbox after the prompt hook
+    // succeeds; `admit: false` models a later attachment/skill rejection.
+    async prompt(text, sessionID = 's', extra = {}, metadata, { admit = true } = {}) {
       const event = {
-        sessionID, messageID: `m${++sequence}`, delivery: 'steer',
+        sessionID, messageID: `m${++sequence}`, delivery: 'steer', metadata,
         prompt: { text, ...extra },
       };
       await hooks.session.get('prompt')(event);
+      if (admit) await emitEvent('session.inbox.enqueued', { sessionID, inboxID: event.messageID }, time);
       return event;
     },
-    async emit(type, data = {}, created = ++time) {
-      await new Promise(resolve => eventReader.resolve({
-        event: { type, data: { sessionID: 's', ...data }, created },
-        done: resolve,
-      }));
-    },
+    emit: emitEvent,
     modelEvent: (model, sessionID = 's') => ({ model, sessionID, agent: 'build', kind: 'primary' }),
   };
 }
@@ -184,15 +194,15 @@ test('admission awaits the cross-provider switch, preserves mentions and checks 
 
 test('a blocked or revoked quota cannot proceed through admission or the model backstop', async t => {
   let available = false;
-  const f = await fixture(t, { route: () => available ? route(first) : { status: 'blocked', reasons: ['quota unavailable'] } });
+  const f = await fixture(t, { route: () => available ? route(first) : quotaUnavailable });
   f.sessions.get('s').agent = 'tokenwise';
-  await assert.rejects(f.prompt('hello'), /quota unavailable/);
+  await assert.rejects(f.prompt('hello'), /usage is unavailable/);
   assert.deepEqual(f.selections, []);
   await assert.rejects(f.hooks.session.get('experimental.model.resolve')(f.modelEvent(first)), /no current approved route/);
   available = true;
   await f.prompt('hello again');
   available = false;
-  await assert.rejects(f.hooks.session.get('model.request')(f.modelEvent(first)), /quota unavailable/);
+  await assert.rejects(f.hooks.session.get('model.request')(f.modelEvent(first)), /usage is unavailable/);
 });
 
 function setEnv(t, updates) {
@@ -270,6 +280,21 @@ test('plugin reloads default config on the next admission when initially absent'
   assert.equal(f.selections[0].model.providerID, 'claude-agent');
 });
 
+test('revoking subscriptions after admission blocks the next dispatch', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tokenwise-plugin-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configFile = join(dir, 'config.json');
+  const snapshotFile = join(dir, 'snapshot.json');
+  setEnv(t, { TOKENWISE_CONFIG: configFile });
+  await writeSnapshot(snapshotFile);
+  await writePluginConfig(configFile, dir, snapshotFile);
+  const f = await fixture(t, { plugin: true });
+  await f.prompt('tokenwise: inspect');
+  const selected = f.sessions.get('s').model;
+  await writeFile(configFile, JSON.stringify({ stateDir: dir, snapshotFile, policy: { subscriptions: [] } }));
+  await assert.rejects(f.hooks.session.get('model.request')(f.modelEvent(selected)), /Confirm subscription provider IDs/);
+});
+
 test('malformed control directives fail closed without routing or sending', async t => {
   const f = await fixture(t);
   for (const text of [
@@ -294,7 +319,7 @@ test('the tokenwise opt-in survives a plugin reload and the off directive clears
   const before = await fixture(t);
   await before.prompt('tokenwise: first');
   const after = await fixture(t, { durable: before.durable });
-  await assert.rejects(after.hooks.session.get('experimental.model.resolve')(after.modelEvent(first)), /new TokenWise prompt/);
+  await assert.rejects(after.hooks.session.get('experimental.model.resolve')(after.modelEvent(second)), /new TokenWise prompt/);
   await after.prompt('second');
   assert.equal(after.requests[0].sessionID, 's');
   await after.emit('session.execution.succeeded');
@@ -347,7 +372,7 @@ test('mid-turn lost quota fails closed at model.request and recovers on a new pr
   let preferred = first;
   const f = await fixture(t, {
     route: input => available ? route(input.override ?? preferred)
-      : { status: 'blocked', reasons: ['quota unavailable'], retryAt: 20_000 },
+      : { ...quotaUnavailable, retryAt: 20_000 },
   });
   f.sessions.get('s').model = second;
   await f.prompt('tokenwise: inspect');
@@ -357,7 +382,7 @@ test('mid-turn lost quota fails closed at model.request and recovers on a new pr
 
   available = false;
   await assert.rejects(f.hooks.session.get('model.request')(f.modelEvent(first)), error => {
-    assert.match(error.message, /quota unavailable/);
+    assert.match(error.message, /usage is unavailable/);
     assert.match(error.message, /No request was sent/);
     assert.match(error.message, /Submit a new TokenWise prompt/);
     return true;
@@ -368,7 +393,7 @@ test('mid-turn lost quota fails closed at model.request and recovers on a new pr
   await assert.rejects(f.hooks.session.get('model.request')(f.modelEvent(first)), /No request was sent/);
 
   await f.emit('session.execution.failed');
-  await assert.rejects(f.prompt('again'), /quota unavailable/);
+  await assert.rejects(f.prompt('again'), /usage is unavailable/);
   preferred = second;
   available = true;
   await f.prompt('again');
@@ -417,6 +442,24 @@ test('a pin or picker change stays exact until the user asks for automatic routi
   assert.equal(f.requests.at(-1).override, undefined);
 });
 
+test('default effort stays pinned and native OpenChamber children inherit routing from their managed owner', async t => {
+  const f = await fixture(t);
+  const defaultSecond = { providerID: second.providerID, id: second.id };
+  await f.prompt('tokenwise: pin claude-agent/two#default -- examine');
+  assert.deepEqual(f.requests[0].override, { ...defaultSecond, variant: 'default' });
+  await f.hooks.session.get('model.request')(f.modelEvent(defaultSecond));
+  assert.deepEqual(f.requests.at(-1).override, { ...defaultSecond, variant: 'default' });
+
+  f.sessions.set('owned', {
+    id: 'owned', model: defaultSecond, time: {},
+    metadata: { openchamber: { kind: 'operator-child', parentID: 's' } },
+  });
+  await f.prompt('Review findings', 'owned', {}, { openchamber: { promptedBy: { sessionID: 's', title: 'Lead' } } });
+  assert.equal(f.requests.at(-1).sessionID, 'owned');
+  assert.equal(f.requests.at(-1).task.role, 'child');
+  assert.deepEqual(f.requests.at(-1).override, { ...defaultSecond, variant: 'default' });
+});
+
 test('retry switches once after a quota refusal, observes dispatches, and reconsiders after cooldown', async t => {
   const f = await fixture(t);
   await f.prompt('tokenwise: do work');
@@ -426,6 +469,7 @@ test('retry switches once after a quota refusal, observes dispatches, and recons
     ...f.modelEvent(first), attempt: 2, decision: { retry: true, delay: 5000 },
     error: { type: 'provider.quota', status: 429, retryAfterMs: 2000 },
   };
+  f.hooks.session.get('http.response')({ ...f.modelEvent(first), response: { ok: false, status: 429 } });
   await f.hooks.session.get('retry')(failure);
   assert.deepEqual(failure.decision, { retry: true, delay: 0 });
   assert.deepEqual(f.selections, [{ sessionID: 's', model: second }]);
@@ -448,9 +492,40 @@ test('retry switches once after a quota refusal, observes dispatches, and recons
   await f.hooks.session.get('model.request')(f.modelEvent(first));
   const assistantMessageID = 'assistant';
   await f.emit('session.step.started', { assistantMessageID, model: first, started: 90_000 });
-  await f.emit('session.step.streamed', { assistantMessageID }, 90_025);
+  await f.emit('session.step.first-token', { assistantMessageID }, 90_025);
+  await f.emit('session.step.streamed', { assistantMessageID }, 90_050);
   await f.emit('session.step.ended', { assistantMessageID }, 90_100);
   assert.deepEqual(f.observations.at(-1), { ...first, ok: true, at: 90_100, latencyMs: 25 });
+});
+
+test('a provider error without direct evidence of refusal is never replayed', async t => {
+  const f = await fixture(t);
+  await f.prompt('tokenwise: inspect');
+  await f.hooks.session.get('model.request')(f.modelEvent(first));
+  const failure = {
+    ...f.modelEvent(first), attempt: 2, decision: { retry: true, delay: 5000 },
+    error: { type: 'provider.quota', status: 429 },
+  };
+  await f.hooks.session.get('retry')(failure);
+  assert.deepEqual(failure.decision, { retry: false });
+  assert.deepEqual(f.selections, []);
+});
+
+test('a WebSocket send or Claude SDK dispatch cannot fail over on an HTTP-shaped 429', async t => {
+  for (const model of [first, second]) {
+    const f = await fixture(t, { route: input => route(input.override ?? model) });
+    f.sessions.get('s').model = model;
+    await f.prompt('tokenwise: inspect');
+    const event = f.modelEvent(model);
+    await f.hooks.session.get('model.request')(event);
+    if (model === first) f.hooks.session.get('experimental.ws.send')({ ...event, frame: '{}' });
+    f.hooks.session.get('http.response')({ ...event, response: { ok: false, status: 429 } });
+    const retry = { ...event, attempt: 2, decision: { retry: true, delay: 0 },
+      error: { type: 'provider.quota', status: 429 } };
+    await f.hooks.session.get('retry')(retry);
+    assert.deepEqual(retry.decision, { retry: false });
+    assert.deepEqual(f.selections, []);
+  }
 });
 
 test('a pinned route or accepted response is never replayed on another model', async t => {
@@ -470,8 +545,8 @@ test('a pinned route or accepted response is never replayed on another model', a
 });
 
 test('exhausted fallback preserves provider failure and does not change model', async t => {
-  const f = await fixture(t, { route: input => input.exclude.length
-    ? { status: 'blocked', reasons: ['no fallback quota'] }
+  const f = await fixture(t, { route: input => input.exclude.length || input.providerCooldowns.openai
+    ? quotaUnavailable
     : route(first) });
   const failure = {
     ...f.modelEvent(first), attempt: 2, decision: { retry: true, delay: 5000 },
@@ -481,10 +556,11 @@ test('exhausted fallback preserves provider failure and does not change model', 
   assert.deepEqual(failure.decision, { retry: true, delay: 5000 });
   await f.prompt('tokenwise: inspect');
   await f.hooks.session.get('model.request')(f.modelEvent(first));
+  f.hooks.session.get('http.response')({ ...f.modelEvent(first), response: { ok: false, status: 429 } });
   await f.hooks.session.get('retry')(failure);
   assert.deepEqual(failure.decision, { retry: false });
   assert.deepEqual(f.selections, []);
-  await assert.rejects(f.hooks.session.get('model.request')(f.modelEvent(first)), /no fallback quota/);
+  await assert.rejects(f.hooks.session.get('model.request')(f.modelEvent(first)), /usage is unavailable/);
 });
 
 test('plugin cleanup aborts observation and removes registered hooks', async t => {
@@ -493,4 +569,194 @@ test('plugin cleanup aborts observation and removes registered hooks', async t =
   assert.equal(f.signal.aborted, true);
   assert.equal(f.hooks.session.size, 0);
   assert.equal(f.hooks.tool.size, 0);
+});
+
+test('a wake after reload restores only the exact persisted approval with a fresh check', async t => {
+  const before = await fixture(t);
+  await before.prompt('tokenwise: first');
+  assert.deepEqual(before.durable.get('session/s').approved.model, first);
+
+  let available = false;
+  const after = await fixture(t, {
+    durable: before.durable,
+    route: input => available ? route(input.override) : quotaUnavailable,
+  });
+  const resolve = after.hooks.session.get('experimental.model.resolve');
+  // Not a restorable request kind, a mismatching model, or a failing fresh check.
+  await assert.rejects(resolve({ ...after.modelEvent(first), kind: 'title' }), /new TokenWise prompt/);
+  await assert.rejects(resolve(after.modelEvent(second)), /new TokenWise prompt/);
+  await assert.rejects(resolve(after.modelEvent(first)), /usage is unavailable/);
+  await assert.rejects(after.hooks.tool.get('execute.before')({
+    sessionID: 's', tool: 'subagent', input: { agent: 'explore', prompt: 'x' },
+  }), /new TokenWise prompt/);
+
+  available = true;
+  const restored = after.requests.length;
+  await resolve(after.modelEvent(first));
+  assert.deepEqual(after.requests[restored].override, { ...first, variant: 'low' });
+  assert.equal(after.requests[restored].task.role, 'regular');
+  await after.hooks.session.get('model.request')(after.modelEvent(first));
+  assert.deepEqual(after.requests.at(-1).override, first);
+  assert.deepEqual(after.selections, []);
+  await assert.rejects(after.prompt('busy follow-up'), /previous prompt/);
+
+  // A restored ticket never fails over, even after a confirmed HTTP refusal.
+  await after.hooks.session.get('http.response')({ ...after.modelEvent(first), response: { ok: false, status: 429 } });
+  const retry = { ...after.modelEvent(first), attempt: 2, error: { type: 'provider.rate-limit', status: 429 } };
+  await after.hooks.session.get('retry')(retry);
+  assert.deepEqual(retry.decision, { retry: false });
+  assert.deepEqual(after.selections, []);
+});
+
+test('blocked, cancelled, changed, forged, and protected approvals are never restored', async t => {
+  const durable = new Map();
+  let blocked = false;
+  const f = await fixture(t, { durable, route: input => blocked ? quotaUnavailable : route(input.override ?? first) });
+  const restoreAfterReload = async (model = first) => {
+    const after = await fixture(t, { durable, route: input => route(input.override) });
+    return after.hooks.session.get('experimental.model.resolve')(after.modelEvent(model));
+  };
+
+  await f.prompt('tokenwise: approved');
+  await f.emit('session.execution.succeeded');
+  blocked = true;
+  await assert.rejects(f.prompt('blocked follow-up'), /usage is unavailable/);
+  assert.equal(durable.get('session/s').approved, undefined);
+  await assert.rejects(restoreAfterReload(), /new TokenWise prompt/);
+
+  blocked = false;
+  const admitted = await f.prompt('approved again');
+  assert.equal(durable.get('session/s').approved.messageID, admitted.messageID);
+  await f.emit('session.inbox.cancelled', { inboxID: admitted.messageID });
+  assert.equal(durable.get('session/s').approved, undefined);
+  await assert.rejects(restoreAfterReload(), /new TokenWise prompt/);
+
+  await f.prompt('tokenwise: approved third');
+  const proof = structuredClone(durable.get('session/s'));
+  for (const forged of [
+    { ...proof, approved: { ...proof.approved, model: second } },
+    { ...proof, approved: { ...proof.approved, at: Number.MAX_SAFE_INTEGER } },
+    { ...proof, approved: { ...proof.approved, task: { role: 'owner' } } },
+  ]) {
+    durable.set('session/s', forged);
+    await assert.rejects(restoreAfterReload(forged.approved.model), /new TokenWise prompt/);
+  }
+  // Turned off: the session is unmanaged again and nothing is routed.
+  durable.set('session/s', { ...proof, active: false });
+  const off = await fixture(t, { durable, route: input => route(input.override) });
+  await off.hooks.session.get('experimental.model.resolve')(off.modelEvent(first));
+  assert.deepEqual(off.requests, []);
+  durable.set('session/s', proof);
+  f.sessions.get('s').model = second;
+  const changed = await fixture(t, { durable, route: input => route(input.override) });
+  changed.sessions.get('s').model = second;
+  await assert.rejects(changed.hooks.session.get('experimental.model.resolve')(changed.modelEvent(first)), /new TokenWise prompt/);
+
+  const protectedFixture = await fixture(t, { durable, route: input => route(input.override) });
+  protectedFixture.sessions.get('s').metadata = { openchamber: { poolId: 'pool' } };
+  await protectedFixture.hooks.session.get('experimental.model.resolve')(protectedFixture.modelEvent(second));
+  assert.deepEqual(protectedFixture.requests, []);
+});
+
+test('a command subtask child of a managed parent is gated on its own model', async t => {
+  let childBlocked = false;
+  const f = await fixture(t, {
+    route: input => input.sessionID === 'cmd' && childBlocked ? quotaUnavailable : route(input.override ?? first),
+  });
+  const header = 'You are a subagent spawned by another session.\n';
+  f.sessions.set('cmd', { id: 'cmd', agent: 'explore', parentID: 's', model: second, time: {} });
+  await f.prompt(`${header}unmanaged parent`, 'cmd');
+  assert.deepEqual(f.requests, []);
+
+  await f.prompt('tokenwise: coordinate');
+  await f.prompt(`${header}run the command task`, 'cmd');
+  const request = f.requests.at(-1);
+  assert.equal(request.sessionID, 'cmd');
+  assert.equal(request.task.role, 'child');
+  assert.deepEqual(request.override, { ...second, variant: 'high' });
+  assert.deepEqual(f.sessions.get('cmd').model, second);
+  await assert.rejects(f.hooks.session.get('model.request')(f.modelEvent(first, 'cmd')), /approved session route/);
+  await f.hooks.session.get('model.request')(f.modelEvent(second, 'cmd'));
+
+  f.sessions.set('cmd2', { id: 'cmd2', agent: 'explore', parentID: 's', model: second, time: {} });
+  childBlocked = true;
+  const route2 = f.requests.length;
+  const blockedFixture = f.requests;
+  await f.prompt(`${header}second child`, 'cmd2');
+  assert.equal(blockedFixture[route2].sessionID, 'cmd2');
+  await f.emit('session.execution.succeeded', { sessionID: 'cmd' });
+  await assert.rejects(f.prompt('follow-up', 'cmd'), /usage is unavailable/);
+  assert.deepEqual(f.sessions.get('cmd').model, second);
+
+  f.sessions.set('pooled', {
+    id: 'pooled', agent: 'explore', parentID: 's', model: second, time: {},
+    metadata: { openchamber: { poolId: 'pool' } },
+  });
+  const count = f.requests.length;
+  await f.prompt(`${header}pool work`, 'pooled');
+  assert.equal(f.requests.length, count);
+});
+
+test('an approval and ticket are usable only after OpenCode admits the routed message', async t => {
+  const f = await fixture(t, { admissionWaitMs: 20 });
+  const rejected = await f.prompt('tokenwise: inspect @missing', 's', {}, undefined, { admit: false });
+  assert.equal(f.durable.get('session/s').approved, undefined);
+  await assert.rejects(f.hooks.session.get('model.request')(f.modelEvent(first)), /not admitted/);
+  const after = await fixture(t, { durable: f.durable, route: input => route(input.override) });
+  await assert.rejects(after.hooks.session.get('experimental.model.resolve')(after.modelEvent(first)), /new TokenWise prompt/);
+
+  // A rejected message does not leave the session stuck as pending.
+  f.setTime(10_000_000);
+  const admitted = await f.prompt('tokenwise: inspect again');
+  assert.notEqual(admitted.messageID, rejected.messageID);
+  assert.equal(f.durable.get('session/s').approved.messageID, admitted.messageID);
+  await f.hooks.session.get('model.request')(f.modelEvent(first));
+});
+
+test('a parent opted in by the tokenwise agent gates command children; off and protected parents do not', async t => {
+  const f = await fixture(t);
+  const header = 'You are a subagent spawned by another session.\n';
+  f.sessions.get('s').agent = 'tokenwise';
+  f.sessions.set('cmd', { id: 'cmd', agent: 'explore', parentID: 's', model: second, time: {} });
+  await f.prompt(`${header}first command task`, 'cmd');
+  assert.equal(f.requests.at(-1).sessionID, 'cmd');
+  assert.deepEqual(f.requests.at(-1).override, { ...second, variant: 'high' });
+
+  f.durable.set('session/s', { active: false });
+  f.sessions.set('cmdOff', { id: 'cmdOff', agent: 'explore', parentID: 's', model: second, time: {} });
+  const count = f.requests.length;
+  await f.prompt(`${header}after off`, 'cmdOff');
+  f.durable.delete('session/s');
+  f.sessions.get('s').metadata = { openchamber: { roundId: 'round' } };
+  f.sessions.set('cmdRound', { id: 'cmdRound', agent: 'explore', parentID: 's', model: second, time: {} });
+  await f.prompt(`${header}round work`, 'cmdRound');
+  assert.equal(f.requests.length, count);
+});
+
+test('restoring a final-review approval keeps its reserve classification', async t => {
+  const durable = new Map([['session/s', {
+    active: true, lastModel: first,
+    approved: { model: first, messageID: 'm1', at: 1, task: { role: 'regular', complexity: 'complex', finalReview: true } },
+  }]]);
+  const f = await fixture(t, { durable });
+  await f.hooks.session.get('experimental.model.resolve')(f.modelEvent(first));
+  assert.equal(f.requests[0].task.finalReview, true);
+  assert.equal(f.requests[0].task.complexity, 'complex');
+});
+
+test('local transport faults do not cool down the provider for sibling sessions; confirmed limits do', async t => {
+  const f = await fixture(t);
+  await f.prompt('tokenwise: inspect');
+  await f.hooks.session.get('model.request')(f.modelEvent(first));
+  for (const error of [{ type: 'provider.transport' }, { type: 'provider.timeout' }, { type: 'provider.internal', status: 503 }]) {
+    const retry = { ...f.modelEvent(first), attempt: 2, error };
+    await f.hooks.session.get('retry')(retry);
+    assert.deepEqual(retry.decision, { retry: false });
+  }
+  assert.equal(f.durable.get('cooldown/openai'), undefined);
+  assert.ok(f.observations.every(observation => observation.ok === false && observation.cooldownUntil === undefined));
+
+  await f.hooks.session.get('retry')({ ...f.modelEvent(first), attempt: 3, error: { type: 'provider.rate-limit', status: 429 } });
+  assert.ok(f.durable.get('cooldown/openai') > 0);
+  assert.ok(Number.isFinite(f.observations.at(-1).cooldownUntil));
 });

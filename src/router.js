@@ -1,14 +1,17 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { enrich as enrichCatalog } from './intelligence.js';
+import { readManagedUsage } from './managed.js';
 import { decide as decideRoute } from './policy.js';
 import { effortOf } from './scoring.js';
 import { createState, readLocalJson } from './state.js';
-import { MAX_USAGE_AGE_MS, readUsage as readProviderUsage } from './usage.js';
+import { isBillingWindow, MAX_USAGE_AGE_MS, readUsage as readProviderUsage } from './usage.js';
 
 const SUBSCRIPTIONS = new Set(['openai', 'claude-agent', 'opencode-go']);
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const USAGE_CACHE_MS = 5_000;
+const USAGE_REUSE_MAX_MS = 60_000;
+const USAGE_PROVIDERS = new Map([['openai', 'codex'], ['claude-agent', 'claude'], ['opencode-go', 'opencode-go']]);
 const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const IDENTIFIER = /^[a-z0-9][a-z0-9_.:/@+-]{0,159}$/i;
 const COMPLEXITIES = new Set(['routine', 'standard', 'complex']);
@@ -26,14 +29,19 @@ const SAFE_REASONS = new Set([
   'Subscription quota windows are unknown; refresh usage.',
   'No subscription quota windows were reported; credit balances do not qualify.',
   'The catalog marks this as a paid route.',
+  'OpenCode Go subscription allows only deepseek-v4.1-flash.',
+  'Conflicting records exist for this model in the trusted catalog.',
+  'Claude reports that extra usage is enabled; disable it before routing.',
   'Model is excluded by this request.',
   'Model is unavailable in the trusted catalog.',
   'Required image input support is not confirmed.',
   'Required tool support is not confirmed.',
   'Required reasoning support is not confirmed.',
+  'This variant disables required reasoning.',
   'Requested variant is not advertised by this model.',
 ]);
 const REASON_SUMMARIES = [
+  [/^A context capacity of at least \d+ tokens is not confirmed\.$/, 'Required context capacity is not confirmed.'],
   [/^(provider|model) .* quota is missing, invalid, or past its reset; refresh usage\.$/, 'A quota window needs a fresh reading.'],
   [/^(provider|model) .* quota is exhausted\.$/, 'A quota window is exhausted.'],
   [/^(provider|model) .* quota has .* below the .* reserve\.$/, 'A quota window is below the required reserve.'],
@@ -90,8 +98,22 @@ const CONFIG_VALIDATORS = new Map([
   ['baseUrl', isLoopbackUrl],
   ['snapshot', isSnapshot],
   ['snapshotFile', isPath],
+  ['quotaSource', value => value === 'managed'],
   ['enrichment', value => typeof value === 'boolean'],
 ]);
+
+function usesManagedSource(options) {
+  return options.quotaSource === 'managed';
+}
+
+function assertQuotaSource(options) {
+  if (options.quotaSource !== undefined && options.quotaSource !== 'managed') {
+    throw new TypeError('Invalid TokenWise quotaSource option');
+  }
+  if (usesManagedSource(options) && ['baseUrl', 'snapshot', 'snapshotFile'].some(key => options[key] !== undefined)) {
+    throw new TypeError('quotaSource "managed" cannot be combined with baseUrl, snapshot, or snapshotFile');
+  }
+}
 
 /** Read the explicitly named or XDG user config. Headers are not accepted in
  * JSON; an environment bearer token or cookie requires a configured loopback URL. */
@@ -116,6 +138,9 @@ export async function loadOptions() {
     if (!validate) throw new TypeError('TokenWise config contains an unsupported option');
     if (!validate(value)) throw new TypeError(`Invalid TokenWise config option: ${key}`);
   }
+  if (usesManagedSource(config) && ['baseUrl', 'snapshot', 'snapshotFile'].some(key => Object.hasOwn(config, key))) {
+    throw new TypeError('quotaSource "managed" cannot be combined with baseUrl, snapshot, or snapshotFile');
+  }
   if (config.enrichment && process.env.TOKENWISE_AA_KEY) config.aaKey = process.env.TOKENWISE_AA_KEY;
   if (config.baseUrl && clientToken) {
     if (!/^[a-z0-9._~+/-]+=*$/i.test(clientToken)) throw new TypeError('Invalid TOKENWISE_CLIENT_TOKEN');
@@ -136,10 +161,11 @@ function isNonNegative(value) {
   return Number.isFinite(value) && value >= 0;
 }
 
-function quotaWindows(windows) {
+function quotaWindows(providerId, windows) {
   if (!isObject(windows)) return {};
   return Object.fromEntries(Object.entries(windows).filter(([key, window]) =>
-    isIdentifier(key) && isNonNegative(window?.remainingPercent) && window.remainingPercent <= 100,
+    !isBillingWindow(providerId, key, window) && isIdentifier(key)
+      && isNonNegative(window?.remainingPercent) && window.remainingPercent <= 100,
   ).slice(0, 32).map(([key, { remainingPercent, resetAt, windowSeconds }]) => [key, {
     remainingPercent,
     resetAt: isNonNegative(resetAt) ? resetAt : null,
@@ -151,14 +177,14 @@ function usageForHistory(provider) {
   const { providerId, fetchedAt, configured, usage } = provider;
   if (provider.ok !== true || !isIdentifier(providerId) || !isNonNegative(fetchedAt) || !isObject(usage)) return null;
   const models = Object.fromEntries(Object.entries(usage.models ?? {}).filter(([id]) =>
-    isIdentifier(id),
-  ).slice(0, 128).map(([id, model]) => [id, { windows: quotaWindows(model?.windows) }]));
+    isIdentifier(id) || (providerId === 'claude' && /^[a-z0-9][a-z0-9 ._\-()[\]]{0,159}$/i.test(id)),
+  ).slice(0, 128).map(([id, model]) => [id, { windows: quotaWindows(providerId, model?.windows) }]));
   return {
     providerId,
     ok: true,
     configured: configured === true,
     fetchedAt,
-    usage: { windows: quotaWindows(usage.windows), models },
+    usage: { windows: quotaWindows(providerId, usage.windows), models },
   };
 }
 
@@ -178,7 +204,7 @@ function isCacheable(records, now) {
   return records.length > 0 && records.every(record => isFresh(record, now) && now < firstReset(record));
 }
 
-function safeReasons(decision) {
+export function safeReasons(decision) {
   const messages = decision.status === 'route'
     ? decision.reasons ?? []
     : [...(decision.reasons ?? []), ...(decision.rejections ?? []).flatMap(rejection => rejection.reasons)];
@@ -288,41 +314,99 @@ function sessionKey(value) {
  * explain(sessionID) for the latest saved, sanitized decision (or null).
  */
 export function createRouter(options = {}) {
+  assertQuotaSource(options);
   const now = options.now ?? Date.now;
   const stateDir = resolve(options.stateDir ?? xdgPath('XDG_STATE_HOME', '.local/state'));
   const state = createState(stateDir);
+  // Fresh successful readings are reused for a bounded time (at most
+  // USAGE_REUSE_MAX_MS) and never past their earliest reset or the freshness
+  // cap. Failed, stale and snapshot-file readings are never reused.
   let cachedUsage;
-  let pendingUsage;
+  const cachedProviders = new Map();
+  const pendingUsage = new Map();
+  // Each read speaks for the providers it covers (one for a targeted read,
+  // all for a full read). The newest completed read wins in both directions:
+  // a newer failure or omission removes older cached readings, and a slower
+  // older read can neither repopulate the cache nor override newer results.
+  let readSequence = 0;
+  let newestRead = 0;
+  const latestReading = new Map();
 
-  async function acquireUsage(startedAt) {
-    if (!options.readUsage && options.snapshot === undefined && !options.snapshotFile && !options.baseUrl) return [];
+  function reconcile(sequence, records, only, completedAt) {
+    const result = new Map(records.filter(record => isObject(record)).map(record => [record.providerId, record]));
+    const newest = sequence > newestRead;
+    newestRead = Math.max(newestRead, sequence);
+    for (const providerId of only ? [only] : USAGE_PROVIDERS.values()) {
+      const latest = latestReading.get(providerId);
+      if (latest && latest.sequence > sequence) {
+        if (latest.record) result.set(providerId, latest.record);
+        else result.delete(providerId);
+        continue;
+      }
+      const record = result.get(providerId);
+      latestReading.set(providerId, { sequence, record });
+      if (record && isCacheable([record], completedAt)) cachedProviders.set(providerId, { records: [record], completedAt });
+      else cachedProviders.delete(providerId);
+    }
+    const reconciled = [...result.values()];
+    if (only) cachedUsage = undefined;
+    else if (newest) cachedUsage = isCacheable(reconciled, completedAt) ? { records: reconciled, completedAt } : undefined;
+    return reconciled;
+  }
+
+  async function acquireUsage(startedAt, only) {
+    const managed = usesManagedSource(options);
+    if (!managed && !options.readUsage && options.snapshot === undefined && !options.snapshotFile && !options.baseUrl) return [];
+    const sequence = ++readSequence;
+    let records = [];
+    if (managed) {
+      try {
+        const readUsage = options.readManagedUsage ?? readManagedUsage;
+        const read = await readUsage({
+          env: options.env ?? process.env,
+          fetchImpl: options.fetchImpl ?? globalThis.fetch,
+          now,
+          ...(only ? { only: [only] } : {}),
+        });
+        if (Array.isArray(read)) records = read;
+      } catch {
+        records = [];
+      }
+      return reconcile(sequence, records, only, now());
+    }
+    const { baseUrl, headers, snapshotFile } = options;
     try {
-      const { baseUrl, headers, snapshotFile } = options;
       const snapshot = snapshotFile
         ? await readLocalJson(snapshotFile, { limit: MAX_SNAPSHOT_BYTES })
         : options.snapshot;
-      if (snapshot !== undefined && !isSnapshot(snapshot)) return [];
-      const readUsage = options.readUsage ?? readProviderUsage;
-      // The live reader checks source timestamps after the network round trip.
-      const clock = options.readUsage || snapshot !== undefined ? startedAt : now;
-      const records = await readUsage({ baseUrl, headers, snapshot, now: clock });
-      if (!Array.isArray(records)) return [];
-      const completedAt = now();
-      if (!snapshotFile && isCacheable(records, completedAt)) {
-        cachedUsage = { records, completedAt };
+      if (snapshot === undefined || isSnapshot(snapshot)) {
+        const readUsage = options.readUsage ?? readProviderUsage;
+        // The live reader checks source timestamps after the network round trip.
+        const clock = options.readUsage || snapshot !== undefined ? startedAt : now;
+        const read = await readUsage({ baseUrl, headers, snapshot, now: clock, ...(only ? { only: [only] } : {}) });
+        if (Array.isArray(read)) records = read;
       }
-      return records;
     } catch {
-      return [];
+      records = [];
     }
+    // Snapshot files are reread on every acquisition and never cached.
+    return snapshotFile ? records : reconcile(sequence, records, only, now());
   }
 
-  function getUsage(at) {
-    if (cachedUsage && at >= cachedUsage.completedAt && at - cachedUsage.completedAt < USAGE_CACHE_MS &&
-      isCacheable(cachedUsage.records, at)) return Promise.resolve(cachedUsage.records);
-    cachedUsage = undefined;
-    pendingUsage ??= acquireUsage(at).finally(() => { pendingUsage = undefined; });
-    return pendingUsage;
+  function reusable(entry, at, reuseMs) {
+    return Boolean(entry) && at >= entry.completedAt && at - entry.completedAt < reuseMs && isCacheable(entry.records, at);
+  }
+
+  // `only` names the single usage provider an exact override needs.
+  function getUsage(at, only, reuseMs = USAGE_CACHE_MS) {
+    const reuse = Math.min(Math.max(0, Number.isFinite(reuseMs) ? reuseMs : USAGE_CACHE_MS), USAGE_REUSE_MAX_MS);
+    const cached = only ? cachedProviders.get(only) : cachedUsage;
+    if (reusable(cached, at, reuse)) return Promise.resolve(cached.records);
+    const pendingKey = only ?? '*';
+    if (!pendingUsage.has(pendingKey)) {
+      pendingUsage.set(pendingKey, acquireUsage(at, only).finally(() => pendingUsage.delete(pendingKey)));
+    }
+    return pendingUsage.get(pendingKey);
   }
 
   async function getModels(models, at) {
@@ -336,11 +420,14 @@ export function createRouter(options = {}) {
   }
 
   return {
-    async route({ prompt = '', models = [], task = {}, override, exclude = [], sessionID } = {}) {
+    async route({
+      prompt = '', models = [], task = {}, override, exclude = [], providerCooldowns, sessionID, checkOnly = false, usageReuseMs,
+    } = {}) {
       const key = sessionID === undefined ? undefined : sessionKey(sessionID);
       const startedAt = now();
+      const only = isObject(override) ? USAGE_PROVIDERS.get(override.providerID) : undefined;
       const [records, enriched, history, observations] = await Promise.all([
-        getUsage(startedAt),
+        getUsage(startedAt, only, usageReuseMs),
         getModels(models, startedAt),
         state.history(),
         state.observations(),
@@ -362,12 +449,14 @@ export function createRouter(options = {}) {
       const decision = decide({
         prompt, models: enriched, task, override, exclude, providers, history: priorHistory,
         observations, policy: options.policy ?? {}, now: at,
+        ...(providerCooldowns ? { providerCooldowns } : {}),
       });
 
       const samples = providers.map(usageForHistory).filter(Boolean);
       await Promise.all([
         ...samples.map(sample => state.addHistory(sample)),
-        key === undefined ? undefined : state.saveExplanation(key, redactDecision(decision, enriched, at)),
+        key === undefined || (checkOnly && decision.status === 'route')
+          ? undefined : state.saveExplanation(key, redactDecision(decision, enriched, at)),
       ]);
       return decision;
     },

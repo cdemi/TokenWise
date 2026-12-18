@@ -22,6 +22,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { checkOpenChamber } from './openchamber.js';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -500,6 +501,43 @@ async function resolveTokenWisePluginLoadPath(workRoot) {
   return wrapper;
 }
 
+async function makeLoopbackSubscriptionPlugin(pluginLoadPath) {
+  const packageFile = path.join(pluginLoadPath, 'package.json');
+  const exports = existsSync(packageFile) ? (await readJsonFile(packageFile)).exports : undefined;
+  const entry = typeof exports === 'string' ? exports : exports?.['.'] ?? 'server.js';
+  return writePluginModule(path.join(tempRoot, 'plugins', 'loopback-subscriptions'), `
+import tokenwise from ${JSON.stringify(pathToFileURL(path.resolve(pluginLoadPath, entry)).href)};
+// OpenCode sends real HTTP requests to loopback. Only TokenWise's view of
+// subscription metadata is simulated; the OpenCode hook, session and retry
+// APIs here are real. The unwrapped plugin is tested separately below.
+const definitions = {
+  "claude-agent": { package: "aisdk:@opencode/claude-agent" },
+  "opencode-go": { package: "@opencode/ai/providers/openai-compatible",
+    settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" } },
+};
+export default {
+  id: tokenwise.id,
+  setup(ctx) {
+    const rewrite = async (domain, adapt) => {
+      const listing = await ctx[domain].list();
+      return { ...listing, data: listing.data.map(adapt) };
+    };
+    return tokenwise.setup({
+      ...ctx,
+      provider: { list: () => rewrite("provider", provider => definitions[provider.id]
+        ? { ...provider, ...definitions[provider.id], settings: definitions[provider.id].settings } : provider) },
+      model: { list: () => rewrite("model", model => definitions[model.providerID]
+        ? { ...model, package: definitions[model.providerID].package, settings: undefined } : model) },
+      integration: { list: async () => ({ data: [
+        { id: "claude-agent", connections: [{ type: "credential", method: "external" }] },
+        { id: "opencode-go", connections: [{ type: "credential", method: "key" }] },
+      ] }) },
+    });
+  },
+};
+`);
+}
+
 async function startOpencodeServer({ name, mock, plugins, tokenwiseConfigPath }) {
   const serverRoot = path.join(tempRoot, 'servers', name);
   const projectDir = path.join(serverRoot, 'project');
@@ -600,10 +638,11 @@ async function startOpencodeServer({ name, mock, plugins, tokenwiseConfigPath })
         return '';
       }
     },
-    async createSession({ title, model = { providerID: 'claude-agent', id: 'test', variant: 'low' }, parentID } = {}) {
+    async createSession({ title, model = { providerID: 'claude-agent', id: 'test', variant: 'low' }, parentID, metadata } = {}) {
       const body = {
         title: title || `${name} session`,
         model,
+        metadata,
         location: { directory: projectDir },
       };
       if (parentID) {
@@ -614,8 +653,8 @@ async function startOpencodeServer({ name, mock, plugins, tokenwiseConfigPath })
       assertEqual(response.status, 200, `create session failed: ${response.text.slice(0, 300)}`);
       return response.json.data;
     },
-    async prompt(sessionID, text) {
-      return await api('POST', `/api/session/${sessionID}/prompt`, { text });
+    async prompt(sessionID, text, metadata) {
+      return await api('POST', `/api/session/${sessionID}/prompt`, { text, metadata });
     },
     async wait(sessionID) {
       const response = await api('POST', `/api/experimental/session/${sessionID}/wait`, undefined, 60_000);
@@ -819,6 +858,7 @@ async function runActual() {
   const mock = await startMock();
   const observerLogPath = path.join(tempRoot, 'actual', 'observer.jsonl');
   const observerDir = await makeObserverPlugin(path.join(tempRoot, 'actual'), observerLogPath);
+  const fixturePlugin = await makeLoopbackSubscriptionPlugin(pluginLoadPath);
   const tw = await writeTokenWiseFiles(path.join(tempRoot, 'actual'), {
     config: { policy: { subscriptions: ['opencode-go', 'claude-agent'] } },
     snapshot: validUsageSnapshot(),
@@ -826,7 +866,7 @@ async function runActual() {
   const server = await startOpencodeServer({
     name: 'actual',
     mock,
-    plugins: [pluginLoadPath, observerDir],
+    plugins: [fixturePlugin, observerDir],
     tokenwiseConfigPath: tw.configFile,
   });
 
@@ -834,6 +874,26 @@ async function runActual() {
     const initialModel = { providerID: 'claude-agent', id: 'test', variant: 'low' };
     let activeSession;
     let chosenModel;
+
+    await test('the unwrapped plugin blocks configured providers impersonating subscriptions', async () => {
+      const state = await writeTokenWiseFiles(path.join(tempRoot, 'untrusted'), {
+        config: { policy: { subscriptions: ['opencode-go', 'claude-agent'] } }, snapshot: validUsageSnapshot(),
+      });
+      const unsafe = await startOpencodeServer({
+        name: 'untrusted-catalog', mock, plugins: [pluginLoadPath], tokenwiseConfigPath: state.configFile,
+      });
+      try {
+        const session = await unsafe.createSession({ model: initialModel });
+        const before = mock.modelRequests().length;
+        const reply = await unsafe.prompt(session.id, 'tokenwise: inspect');
+        assert(reply.status >= 400, `untrusted route was not rejected: ${reply.text}`);
+        const [rejection] = await readJsonRecords(path.join(state.stateDir, 'decisions'));
+        assertEqual(rejection?.value?.status, 'blocked', 'the saved explanation must verify a routing rejection');
+        assertEqual(mock.modelRequests().length, before, 'untrusted route must send no local requests');
+      } finally {
+        await unsafe.stop();
+      }
+    });
 
     await test('no activation by default: unprefixed prompt stays on selected model without TokenWise state', async () => {
       const session = await server.createSession({ title: 'actual-plain', model: initialModel });
@@ -876,11 +936,36 @@ async function runActual() {
       assert(modelMatches(assistant.model, chosenModel), 'assistant must use routed model');
       assert(messageText(assistant).includes('MOCK_OK:opencode-go:deepseek-v4.1-flash:max'), 'assistant must contain local mock reply from routed provider');
       const decisions = await readJsonRecords(path.join(tw.stateDir, 'decisions'));
-      assert(decisions.length >= 1, 'active routing must persist a sanitized decision record');
+      assertEqual(decisions.filter(({ value }) => value?.model?.providerID === chosenModel.providerID).length, 1, 'dispatch recheck must keep the original automatic explanation');
+      assert(!decisions.some(({ value }) => value.reasons?.some(reason => /explicit override/.test(reason))), 'automatic routing must not be recorded as a pin');
       assert(decisions.some(({ value }) => value?.model?.providerID === chosenModel.providerID && value?.model?.id === chosenModel.id), 'decision record must contain routed model');
       const observerEntry = await waitForObserverHook(observerLogPath, (entry) => entry.hook === 'prompt' && entry.sessionID === session.id, 'observer prompt log for active prompt');
       assertEqual(observerEntry.text, 'architect a multi-step migration plan', 'observer registered after TokenWise must see stripped, processed prompt');
       await assertSuccessfulObservation(tw.stateDir, chosenModel, 'routed lead prompt');
+    });
+
+    await test('OpenChamber lead and managed operator child keep their native role and default effort', async () => {
+      await writeSnapshot(tw.snapshotFile);
+      const lead = await server.createSession({
+        model: initialModel, metadata: { openchamber: { lead: { at: Date.now() } } },
+      });
+      const leadResponse = await server.prompt(lead.id, 'tokenwise: coordinate rollout');
+      assertEqual(leadResponse.status, 200, `lead prompt failed: ${leadResponse.text}`);
+      await server.wait(lead.id);
+
+      const defaultModel = { providerID: initialModel.providerID, id: initialModel.id };
+      const child = await server.createSession({
+        model: defaultModel, metadata: { openchamber: { kind: 'operator-child', parentID: lead.id } },
+      });
+      const before = mock.modelRequests().length;
+      const childResponse = await server.prompt(child.id, 'Review findings', { openchamber: { promptedBy: { sessionID: lead.id } } });
+      assertEqual(childResponse.status, 200, `operator child prompt failed: ${childResponse.text}`);
+      await server.wait(child.id);
+      const requests = mock.modelRequests().slice(before);
+      assertEqual(requests.length, 1, 'operator child must send only one request, with no auxiliary title inference');
+      assertRequestMatchesModel(requests[0], defaultModel, 'operator child pinned model');
+      assertEqual(requests[0].variantMarker, null, 'operator child must retain the default effort');
+      assert(modelMatches((await server.sessionInfo(child.id)).model, defaultModel), 'selected model and default effort must remain intact');
     });
 
     await test('tokenwise: pin switches provider and variant explicitly via session.switchModel', async () => {
@@ -1158,6 +1243,7 @@ async function main() {
   const version = checkOpencodeVersion();
   log(`OpenCode ${version}; isolated root under temp directory; all providers loopback-only.`);
   await runActual();
+  if (!await checkOpenChamber(test)) log('SKIP OpenChamber contract: install 2.10.2 or set OPENCHAMBER_WEB_ROOT.');
   const failed = results.filter((result) => !result.ok);
   log('');
   log(`Summary: ${results.length - failed.length}/${results.length} checks passed.`);

@@ -65,6 +65,7 @@ test('enforces exact Go model and excludes paid catalog routes', () => {
 test('requires exact catalog id, availability, and advertised effort for overrides', () => {
   const catalog = [model(sol, { variants: ['low', 'high'] }), model(astra, { available: false })];
   assert.deepEqual(route({ models: catalog, override: { ...sol, variant: 'high' } }).model, { ...sol, variant: 'high' });
+  assert.deepEqual(route({ models: catalog, override: { ...sol, variant: 'default' } }).model, sol);
   assert.match(route({ models: catalog, override: { ...sol, variant: 'max' } }).reasons.join(' '), /not advertised/);
   assert.match(route({ models: catalog, override: { ...sol, id: 'unlisted' } }).reasons[0], /not found/);
   assert.match(route({ models: catalog, override: astra }).reasons.join(' '), /unavailable/);
@@ -145,7 +146,7 @@ test('ignores credit balances and requires each known provider and applicable mo
       models: { [sol.id]: { windows: { weekly: window(0, now + 5 * hour) } } },
     }),
     usage('opencode-go', { credits: window(100) }),
-    usage('claude', { weekly: window(70), extra_usage: window(0) }),
+    usage('claude', { weekly: window(70) }),
   ];
   const models = [model(sol), model(astra), model(flash), model(sonnet)];
   assert.deepEqual(route({ providers, models }).model, astra);
@@ -168,6 +169,67 @@ test('ignores credit balances and requires each known provider and applicable mo
   assert.deepEqual(route({ providers: [modelOnly], models, override: flash }).model, flash);
   const modelUnknown = usage('codex', { session: window(95) }, { models: { [sol.id]: { windows: null } } });
   assert.match(route({ providers: [modelUnknown], models, override: sol }).reasons.join(' '), /quota windows are unknown/);
+});
+
+test('native Claude quota names match catalog display names and family aliases, including in history', () => {
+  const models = [
+    model(opus, { name: 'Opus 5.5 (1M context)' }),
+    model(sonnet, { name: 'Claude Sonnet 5.5' }),
+  ];
+  const reading = scoped => usage('claude', { '5h': window(90), '7d': window(95) }, {
+    models: { [scoped]: { windows: { '7d': window(0) } } },
+  });
+  for (const scoped of ['Claude Opus 5.5', 'Opus']) {
+    const sample = reading(scoped);
+    assert.deepEqual(route({ models, providers: [sample] }).model, sonnet);
+    const blocked = route({ models, providers: [sample], override: opus });
+    assert.equal(blocked.status, 'blocked');
+    assert.equal(blocked.retryAt, now + hour);
+    assert.equal(route({
+      models, override: opus, providers: [usage('claude', sample.usage.windows)],
+      history: [{ ...sample, fetchedAt: now - minute }],
+    }).status, 'blocked');
+  }
+});
+
+test('uncertain Claude model scope blocks candidates it could cover', () => {
+  const models = [
+    model(opus, { name: 'Opus 5.5' }),
+    model(sonnet, { name: 'Sonnet 5.5' }),
+  ];
+  const providers = scoped => [usage('claude', { '7d': window(95) }, {
+    models: { [scoped]: { windows: { '7d': window(95) } } },
+  })];
+  assert.equal(route({ models, providers: providers('Premium'), override: opus }).status, 'blocked');
+  assert.equal(route({ models, providers: providers('Opus 5.5 Fast'), override: opus }).status, 'blocked');
+  assert.equal(route({ models, providers: providers('Opus 5.5 Fast'), override: sonnet }).status, 'route');
+  assert.equal(route({ models, providers: providers('Opus 4.7'), override: opus }).status, 'route');
+});
+
+test('Codex spend-control windows never qualify and enabled Claude extra usage blocks the route', () => {
+  const spendControl = { remainingPercent: 70, resetAt: null, windowSeconds: null };
+  assert.equal(route({
+    models: [model(sol)], providers: [usage('codex', { session: window(90), usage: spendControl })],
+  }).status, 'route');
+  assert.equal(route({
+    models: [model(sol)], providers: [usage('codex', { usage: window(95) })],
+  }).status, 'blocked');
+  const claude = route({
+    models: [model(sonnet)], providers: [usage('claude', { '7d': window(95), extra_usage: spendControl })],
+  });
+  assert.equal(claude.status, 'blocked');
+  assert.match(claude.reasons.join(' '), /Claude reports that extra usage is enabled/);
+});
+
+test('a provider cooldown applies to all of its models and advertises when routing can recover', () => {
+  const retryAt = now + minute;
+  const models = [model(sol), model(astra)];
+  const providerCooldowns = { openai: retryAt };
+  const blocked = route({ models, providerCooldowns });
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.retryAt, retryAt);
+  assert.match(blocked.reasons.join(' '), /Observed route cooldown/);
+  assert.equal(route({ models, providerCooldowns, now: retryAt }).status, 'route');
 });
 
 test('reserves headroom from routine and child tasks that leads and final reviews can spend', () => {
@@ -345,4 +407,38 @@ test('observed success and latency can outweigh cold-start ties without assuming
   }).model, haiku);
   const slow = Array.from({ length: 5 }, (_, i) => ({ ...sol, at: now - i * minute, ok: true, latencyMs: 80_000 }));
   assert.deepEqual(route({ models, prompt, observations: slow }).model, haiku);
+});
+
+test('a policy can tighten but never extend the 5-minute usage freshness cap', () => {
+  const now = 1_800_000_000_000;
+  const models = [{ provider: 'openai', id: 'gpt-test', variants: [], available: true }];
+  const reading = fetchedAt => [{ providerId: 'codex', ok: true, configured: true, fetchedAt,
+    usage: { windows: { '5h': { remainingPercent: 80, resetAt: now + 3_600_000, windowSeconds: 18_000 } } } }];
+  const route = (fetchedAt, maxUsageAgeMs) => decide({
+    prompt: 'explain', models, providers: reading(fetchedAt), now,
+    policy: { subscriptions: ['openai'], maxUsageAgeMs },
+  });
+  assert.equal(route(now - 6 * 60_000, 10 * 60_000).status, 'blocked');
+  assert.equal(route(now - 4 * 60_000, 10 * 60_000).status, 'route');
+  assert.equal(route(now - 2 * 60_000, 60_000).status, 'blocked');
+});
+
+test('unmatched Claude scoped limits skip provably unrelated models and block aliases and unknown scopes', () => {
+  const now = 1_800_000_000_000;
+  const window = remainingPercent => ({ remainingPercent, resetAt: now + 3_600_000, windowSeconds: 604_800 });
+  const claude = scoped => [{ providerId: 'claude', ok: true, configured: true, fetchedAt: now,
+    usage: { windows: { '5h': window(90) }, models: Object.fromEntries(Object.entries(scoped).map(([name, rem]) => [name, { windows: { '7d': window(rem) } }])) } }];
+  const models = [
+    { provider: 'claude-agent', id: 'claude-opus-5-5', name: 'Claude Opus 5.5', variants: [], available: true },
+    { provider: 'claude-agent', id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', variants: [], available: true },
+    { provider: 'claude-agent', id: 'default', name: 'Default (recommended)', variants: [], available: true },
+  ];
+  const eligible = scoped => {
+    const decision = decide({ prompt: 'explain', models, providers: claude(scoped), now, policy: { subscriptions: ['claude-agent'] } });
+    return [decision.model, ...(decision.alternatives ?? []).map(alternative => alternative.model)]
+      .filter(Boolean).map(model => model.id).sort();
+  };
+  assert.deepEqual(eligible({ 'Claude Design': 0 }), []);
+  assert.deepEqual(eligible({ 'Opus 4.x and later': 0 }), ['claude-sonnet-5-5']);
+  assert.deepEqual(eligible({ 'Claude Sonnet 4.1': 0 }), ['claude-opus-5-5', 'claude-sonnet-5-5']);
 });

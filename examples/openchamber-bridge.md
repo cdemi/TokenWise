@@ -1,12 +1,14 @@
 # OpenChamber lead-agent bridge
 
-The CLI is a dry-run router: it never dispatches a prompt, invokes a model, or
-runs a shell. An OpenChamber lead agent can pass the JSON envelope returned by
-its `models.search` and `usage.read` tools directly to `tokenwise route`.
+The CLI is a dry-run router: it never dispatches a prompt, invokes a model, runs
+a shell, or starts a daemon. An OpenChamber lead agent can pass the JSON
+envelopes returned by its `models.search` and `usage.read` tools directly to
+`tokenwise route`.
 
 ## Tool shapes the bridge accepts
 
-`models.search` returns a full envelope (`schemaVersion`, `ok`, `action`, `data`):
+`models.search` returns a full envelope (`schemaVersion`, `ok`, `action`,
+`data`). See `models-search.json` for a complete synthetic example; its shape is:
 
 ```json
 {
@@ -42,9 +44,11 @@ qualified `id`, or `modelID` fields (for example `opencode-go/...` paired with
 `provider: "OpenAI"`, `providerID: "openai"`, or a different `modelID`) are
 rejected rather than silently resolved.
 
-`usage.read` returns its own envelope:
+`usage.read` returns its own envelope. Timestamps are epoch milliseconds and
+must describe a fresh reading (generated at read time, no older than 5 minutes
+and before the earliest reset). The field shape is:
 
-```json
+```text
 {
   "schemaVersion": 1,
   "ok": true,
@@ -52,27 +56,19 @@ rejected rather than silently resolved.
   "data": {
     "providers": [
       {
-        "providerId": "codex",
-        "providerName": "Codex",
+        "providerId": "codex" | "claude" | "opencode-go",
+        "providerName": "...",
         "ok": true,
         "configured": true,
-        "fetchedAt": 1797546000000,
+        "fetchedAt": <epoch-ms now>,
         "usage": {
           "windows": {
-            "5h": { "usedPercent": 25, "remainingPercent": 75, "windowSeconds": 18000, "resetAt": 1797549600000 },
-            "weekly": { "usedPercent": 20, "remainingPercent": 80, "windowSeconds": 604800, "resetAt": 1797805200000 }
-          }
-        }
-      },
-      {
-        "providerId": "opencode-go",
-        "providerName": "OpenCode Go",
-        "ok": true,
-        "configured": true,
-        "fetchedAt": 1797546000000,
-        "usage": {
-          "windows": {
-            "5h": { "usedPercent": 45, "remainingPercent": 55, "windowSeconds": null, "resetAt": 1797550800000 }
+            "<window-name>": {
+              "usedPercent": <0..100>,
+              "remainingPercent": <0..100>,
+              "windowSeconds": <positive number, or null for OpenCode Go>,
+              "resetAt": <epoch-ms in the future>
+            }
           }
         }
       }
@@ -88,12 +84,25 @@ IDs in the snapshot are `codex`, `claude`, and `opencode-go`. Windows need
 `remainingPercent` and a future `resetAt`; `windowSeconds` may be `null` for
 OpenCode Go windows (as real `usage.read` reports them), while numeric
 `windowSeconds` must be positive. Stale or failed readings fail closed and
-cause a blocked result.
+cause a blocked result. Scoped Claude quota windows use display names and are
+matched conservatively against catalog model names and aliases; ambiguous
+scopes block.
+
+Print a complete fresh synthetic `usage.read` envelope:
+
+```bash
+node examples/make-request.mjs usage
+```
+
+`make-request.mjs` uses the current clock for `fetchedAt` and every `resetAt`,
+and sets synthetic remaining quotas. It does not read user config, contact
+OpenChamber, or contain credentials. Regenerate it rather than reusing old
+snapshot output.
 
 ## Combined route request
 
-Put the tool envelopes under `modelsSearch` and `usageRead` alongside the routing
-fields, then pipe the combined object to `tokenwise route`:
+Put the tool envelopes under `modelsSearch` and `usageRead` alongside the
+routing fields:
 
 ```json
 {
@@ -107,15 +116,27 @@ fields, then pipe the combined object to `tokenwise route`:
 }
 ```
 
-Complete synthetic examples are in `examples/bridge-input.json` and
-`examples/route-input.json`. The JSON fixtures use frozen synthetic timestamps
-so their shapes stay readable; replace `usageRead` with a fresh `usage.read`
-result (or use `--demo`, which constructs time-relative quotas) before expecting
-a live route, because stale snapshots fail closed:
+The empty arrays above are placeholders for shape only. Generate a complete
+fresh request instead of reusing stored snapshots:
 
 ```bash
-node bin/tokenwise.js route < examples/bridge-input.json
+node examples/make-request.mjs bridge > /tmp/tokenwise-bridge-request.json
+node bin/tokenwise.js route --demo < /tmp/tokenwise-bridge-request.json
 ```
+
+`--demo` ignores user config and the request's `usageRead` timestamps, and uses
+synthetic models and time-relative quotas in a temporary private state
+directory. To route against the generated fresh snapshot with your own
+confirmed subscriptions, use your private config (no `--demo`):
+
+```bash
+node examples/make-request.mjs bridge | node bin/tokenwise.js route --config /path/to/tokenwise-config.json
+```
+
+The checked-in `tokenwise.config.json` has `"subscriptions": []` and therefore
+blocks routing until the user explicitly confirms providers. `make-request.mjs
+route` emits the same synthetic request with a normalized `models` array
+instead of `modelsSearch`.
 
 The CLI reads only the documented fields. Do not include credentials, API keys,
 cookies, auth headers, or account labels in the JSON; none are needed because
@@ -135,19 +156,19 @@ inputs. `override` may be `"provider/id"`, `"provider/id#variant"`, or an object
 
 `--pretty` pretty-prints stdout JSON. `--config <path>` reads an options JSON
 file; `--state-dir <dir>` overrides the private state directory. Never add a
-provider to `policy.subscriptions` without explicit user confirmation. The
-sample `examples/tokenwise.config.json` intentionally has `"subscriptions": []`.
+provider to `policy.subscriptions` without explicit user confirmation.
 
 ## Offline demo
 
 ```bash
-printf '{"prompt":"Summarize the release notes"}\n' | node bin/tokenwise.js route --demo
+printf '{"prompt":"Summarize the release notes"}\n' | node bin/tokenwise.js route --demo --pretty
 ```
 
 Demo mode ignores user config, builds synthetic models and time-relative
 synthetic quotas only for the demonstration, marks the result `"demo": true`,
 uses a temporary private state directory, and deletes it afterwards. It does
-not persist into real state or dispatch anything.
+not persist into real state or dispatch anything. `--demo` cannot be combined
+with `--config` or `--state-dir`.
 
 ## Explicit outcome feedback and explanation
 
@@ -155,15 +176,19 @@ Outcome observations are only recorded when explicitly supplied; the CLI does
 not infer quality or send anything to a model:
 
 ```bash
-node bin/tokenwise.js feedback < examples/feedback.json
+state=$(mktemp -d)
+chmod 700 "$state"
+node bin/tokenwise.js feedback --state-dir "$state" < examples/feedback.json
+node bin/tokenwise.js explain ses_example --state-dir "$state"
+rm -rf "$state"
 ```
 
 Required fields are `providerID`, `id`, and a boolean `ok`. Optional fields are
 `variant`, `at`, `latencyMs`, `quality` (0..1), `cooldownUntil`, and `kind`.
-`observe` is an alias for `feedback`.
+`observe` is an alias for `feedback`. `examples/feedback.json` omits `at` so
+the CLI records the current time.
 
-Read the latest saved explanation for a session (`null` if none):
-
-```bash
-node bin/tokenwise.js explain ses_example
-```
+The `explain` command above prints the latest saved explanation for that session
+(`null` if none). Use the same config and state directory as the plugin to see
+its saved decisions. State defaults to `$XDG_STATE_HOME/tokenwise` (or
+`~/.local/state/tokenwise`) and must be private (`0700`) and user-owned.

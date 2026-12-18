@@ -17,13 +17,24 @@
 // 3. a v2 GET /api/model response { location, data: Model.Info[] }, or a
 //    normalized { models: Model[] } wrapper.
 //
-// Optional context is internal/test input: { providers, integrations,
-// requireOpenAiAuth }. The live plugin context path sets requireOpenAiAuth so
-// OpenAI is included only with active, healthy OAuth metadata.
+// The live plugin additionally checks subscription transport and connection
+// metadata; normalizing a dry-run catalog never authorizes a dispatch.
 
 const ALLOWED_PROVIDERS = new Set(['openai', 'claude-agent', 'opencode-go']);
 const OPENCODE_GO_MODEL = 'deepseek-v4.1-flash';
 const MAX_EPOCH_MS = 8.64e15;
+const CLAUDE_PACKAGE = 'aisdk:@opencode/claude-agent';
+const GO_PACKAGE = '@opencode/ai/providers/openai-compatible';
+const OPENAI_PACKAGES = new Set([
+  '@opencode/ai/providers/openai',
+  '@opencode/ai/providers/openai/chat',
+  '@opencode/ai/providers/openai/responses',
+]);
+const CLAUDE_BILLING_ENV = [
+  'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS',
+  'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_MANTLE',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+];
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -223,7 +234,7 @@ function indexIntegrations(integrations) {
 }
 
 function activeConnection(integration) {
-  return Array.isArray(integration.connections) ? integration.connections[0] : undefined;
+  return Array.isArray(integration?.connections) ? integration.connections[0] : undefined;
 }
 
 function needsAuth(connection) {
@@ -244,11 +255,53 @@ function providerIntegration(providerID, provider, integrationMap) {
   const integrationID = isObject(provider) && typeof provider.integrationID === 'string' && provider.integrationID.length > 0
     ? provider.integrationID
     : providerID;
-  return integrationMap.get(integrationID) ?? (integrationID === providerID ? undefined : integrationMap.get(providerID));
+  return integrationMap.get(integrationID);
 }
 
-function providerAllowed(providerID, provider, integrationMap, requireOpenAiAuth) {
+function subscriptionConnection(providerID, provider, integrationMap) {
+  const integrationID = provider.integrationID ?? providerID;
+  if (provider.experimental?.identity !== undefined) return false;
+  if (providerID === 'openai') return integrationID === 'openai' && openAiAuthAllowed(integrationMap.get(integrationID));
+  const active = activeConnection(integrationMap.get(integrationID));
+  if (active?.type !== 'credential' || needsAuth(active)) return false;
+  if (providerID === 'claude-agent') {
+    return integrationID === 'claude-agent' && active.method === 'external'
+      && !CLAUDE_BILLING_ENV.some(name => Boolean(process.env[name]));
+  }
+  // OpenChamber checks Console credentials before a standalone Go key. If
+  // both are active, it cannot identify which account supplied the meter.
+  return ['key', 'oauth'].includes(active.method)
+    && (integrationID === 'opencode' || (integrationID === 'opencode-go'
+      && !activeConnection(integrationMap.get('opencode'))));
+}
+
+function overridesAuthentication({ settings, headers }) {
+  return ['apiKey', 'authToken', 'accessToken'].some(key => settings?.[key] !== undefined)
+    || Object.keys(headers ?? {}).some(key => /^(?:authorization|api-key|x-api-key|x-goog-api-key)$/i.test(key));
+}
+
+function subscriptionTransport(provider, model, variant) {
+  const layers = variant ? [provider, model, variant] : [provider, model];
+  if (layers.some(overridesAuthentication)) return false;
+  const baseURL = (variant?.settings?.baseURL ?? model.settings?.baseURL ?? provider.settings?.baseURL);
+  const pkg = model.package ?? provider.package;
+  switch (provider.id) {
+    case 'openai':
+      return OPENAI_PACKAGES.has(pkg) && (baseURL === undefined || /^https:\/\/(?:api\.openai\.com\/v1|chatgpt\.com\/backend-api\/codex)\/?$/.test(baseURL));
+    case 'claude-agent':
+      return pkg === CLAUDE_PACKAGE && baseURL === undefined && layers.every(layer =>
+        layer.settings?.configDir === undefined || (typeof layer.settings.configDir === 'string'
+          && layer.settings.configDir === process.env.CLAUDE_CONFIG_DIR));
+    case 'opencode-go':
+      return pkg === GO_PACKAGE && /^https:\/\/opencode\.ai\/(?:inference\/go\/openai|zen\/go)\/v1\/?$/.test(baseURL);
+    default:
+      return false;
+  }
+}
+
+function providerAllowed(providerID, provider, integrationMap, requireOpenAiAuth, live) {
   if (!ALLOWED_PROVIDERS.has(providerID)) return false;
+  if (live) return subscriptionConnection(providerID, provider, integrationMap);
   const integration = providerIntegration(providerID, provider, integrationMap);
   if (providerID === 'openai' && requireOpenAiAuth) {
     return Boolean(integration) && openAiAuthAllowed(integration);
@@ -279,11 +332,12 @@ export function normalizeCatalog(rawModels, context = {}) {
   if (hasIntegrations && !integrations) return [];
   const integrationMap = integrations ? indexIntegrations(integrations) : undefined;
   const requireOpenAiAuth = options.requireOpenAiAuth === true;
+  const live = options.live === true && providerMap && integrationMap;
 
   const allowedProviders = new Set();
   if (providerMap) {
     for (const [providerID, provider] of providerMap) {
-      if (providerAllowed(providerID, provider, integrationMap, requireOpenAiAuth)) allowedProviders.add(providerID);
+      if (providerAllowed(providerID, provider, integrationMap, requireOpenAiAuth, live)) allowedProviders.add(providerID);
     }
   }
 
@@ -296,6 +350,14 @@ export function normalizeCatalog(rawModels, context = {}) {
     } else if (model.provider === 'openai' && requireOpenAiAuth) {
       const integration = integrationMap?.get('openai');
       if (!integration || !openAiAuthAllowed(integration)) continue;
+    }
+    if (live) {
+      const provider = providerMap.get(model.provider);
+      if (!subscriptionTransport(provider, raw)) continue;
+      if (Array.isArray(raw.variants)) {
+        model.variants = normalizeVariants(raw.variants.filter(variant =>
+          typeof variant === 'string' || (isObject(variant) && subscriptionTransport(provider, raw, variant))));
+      }
     }
     output.push(model);
   }
@@ -334,8 +396,7 @@ async function readIntegrations(ctx, providerIDs) {
  * here: the plugin receives the unmodified host ctx (no plugin options), and
  * the router's own user-config policy decides which providers are subscribed.
  * This function performs no transforms, activations, credential resolution, or
- * writes, and fails closed on discovery errors. Live OpenAI requires an active,
- * healthy OAuth (ChatGPT) connection with readable integration metadata.
+ * writes, and fails closed on missing connection or transport evidence.
  */
 export async function catalog(ctx) {
   if (!isObject(ctx)) return [];
@@ -359,6 +420,7 @@ export async function catalog(ctx) {
     if (item.activation === 'disabled' || item.disabled === true
       || item.available === false || item.unavailable === true) continue;
     integrationIDs.add(item.id);
+    if (item.id === 'opencode-go') integrationIDs.add('opencode');
     if (typeof item.integrationID === 'string' && item.integrationID.length > 0) {
       integrationIDs.add(item.integrationID);
     }
@@ -367,6 +429,6 @@ export async function catalog(ctx) {
   return normalizeCatalog(rawModels, {
     providers,
     integrations: integrations ?? [],
-    requireOpenAiAuth: true,
+    live: true,
   });
 }

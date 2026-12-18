@@ -46,7 +46,7 @@ function rawClaude(overrides = {}) {
     providerID: 'claude-agent',
     name: 'Claude Sonnet 5.5',
     type: 'chat',
-    package: '@opencode/claude-agent',
+    package: 'aisdk:@opencode/claude-agent',
     capabilities: { tools: true, input: ['text', 'image', 'pdf'], output: ['text'] },
     variants: [{ id: 'low' }, { id: 'high' }],
     time: { released: T0 + 1 },
@@ -82,7 +82,12 @@ function provider(id, extra = {}) {
     id,
     name: id,
     activation: 'auto',
-    package: '@opencode/ai/providers/test',
+    package: {
+      openai: '@opencode/ai/providers/openai/responses',
+      'claude-agent': 'aisdk:@opencode/claude-agent',
+      'opencode-go': '@opencode/ai/providers/openai-compatible',
+    }[id],
+    ...(id === 'opencode-go' ? { settings: { baseURL: 'https://opencode.ai/inference/go/openai/v1' } } : {}),
     ...extra,
   };
 }
@@ -352,16 +357,13 @@ test('catalog ignores ctx.options and returns all active, connected allowed prov
   }
 });
 
-test('catalog keeps providers configured without integration metadata, including claude-agent and Go', async () => {
+test('active catalog excludes subscriptions without matching connection metadata', async () => {
   const { ctx } = makeContext({
     models: [rawClaude(), rawGo()],
     providers: [provider('claude-agent'), provider('opencode-go')],
     integrations: [],
   });
-  assert.deepEqual((await catalog(ctx)).map((model) => `${model.provider}/${model.id}`), [
-    'claude-agent/claude-sonnet-5-5',
-    'opencode-go/deepseek-v4.1-flash',
-  ]);
+  assert.deepEqual(await catalog(ctx), []);
 
   // A configured provider may have an integration record without an active connection.
   const configured = makeContext({
@@ -369,7 +371,31 @@ test('catalog keeps providers configured without integration metadata, including
     providers: [provider('claude-agent'), provider('opencode-go')],
     integrations: [integration('claude-agent', []), integration('opencode-go', [])],
   });
-  assert.deepEqual((await catalog(configured.ctx)).map((model) => model.provider), ['claude-agent', 'opencode-go']);
+  assert.deepEqual(await catalog(configured.ctx), []);
+});
+
+test('subscription identity cannot authorize a different backend, key or account override', async () => {
+  const claude = integration('claude-agent', [{ type: 'credential', method: 'external' }]);
+  const go = integration('opencode-go', [{ type: 'credential', method: 'key' }]);
+  const openai = integration('openai', [oauthConnection()]);
+  const cases = [
+    { models: [rawClaude()], providers: [provider('claude-agent', { settings: { apiKey: 'fixture' } })], integrations: [claude] },
+    { models: [rawClaude()], providers: [provider('claude-agent', { settings: { configDir: ['/one', '/two'] } })], integrations: [claude] },
+    { models: [rawClaude({ package: '@opencode/ai/providers/anthropic' })], providers: [provider('claude-agent')], integrations: [claude] },
+    { models: [rawOpenAi()], providers: [provider('openai', { experimental: { identity: 'other' } })], integrations: [openai] },
+    { models: [rawOpenAi()], providers: [provider('openai', { integrationID: 'other' })], integrations: [openai] },
+    { models: [rawOpenAi({ settings: { baseURL: 'https://gateway.invalid/v1' } })], providers: [provider('openai')], integrations: [openai] },
+    { models: [rawGo()], providers: [provider('opencode-go', { settings: { baseURL: 'https://opencode.ai/zen/v1' } })], integrations: [go] },
+    { models: [rawGo()], providers: [provider('opencode-go')], integrations: [
+      integration('opencode-go', [{ type: 'env', name: 'OPENCODE_API_KEY' }]),
+    ] },
+  ];
+  for (const sample of cases) assert.deepEqual(await catalog(makeContext(sample).ctx), []);
+  const model = rawOpenAi({ variants: [
+    { id: 'low' }, { id: 'high', headers: { Authorization: 'Bearer fixture' } },
+  ] });
+  const result = await catalog(makeContext({ models: [model] }).ctx);
+  assert.deepEqual(result[0].variants, ['low']);
 });
 
 test('catalog drops models whose provider is not in the active provider list', async () => {
@@ -427,7 +453,7 @@ test('live OpenAI excludes explicit paid flags and does not fall back when integ
     integrations: [],
     includeApi: false,
   });
-  assert.deepEqual((await catalog(noApi.ctx)).map((model) => model.provider), ['claude-agent', 'opencode-go']);
+  assert.deepEqual(await catalog(noApi.ctx), []);
 
   const failedMetadata = makeContext({
     models: [rawOpenAi(), rawClaude()],
@@ -435,7 +461,7 @@ test('live OpenAI excludes explicit paid flags and does not fall back when integ
     integrations: [integration('claude-agent', [])],
     integrationList: async () => { throw new Error('metadata unavailable'); },
   });
-  assert.deepEqual((await catalog(failedMetadata.ctx)).map((model) => model.provider), ['claude-agent']);
+  assert.deepEqual(await catalog(failedMetadata.ctx), []);
 });
 
 test('catalog rejects connected records requiring reauthentication', async () => {
@@ -472,13 +498,13 @@ test('catalog supports integration.get when integration.list is unavailable', as
   assert.deepEqual(getCalls, [{ integrationID: 'openai' }]);
 });
 
-test('catalog uses provider integrationID metadata and fails closed on discovery errors', async () => {
+test('catalog accepts the native Console integration for Go and fails closed on discovery errors', async () => {
   const { ctx } = makeContext({
-    models: [rawOpenAi()],
-    providers: [provider('openai', { activation: 'enabled', integrationID: 'opencode' })],
+    models: [rawGo()],
+    providers: [provider('opencode-go', { integrationID: 'opencode' })],
     integrations: [integration('opencode', [oauthConnection()])],
   });
-  assert.deepEqual((await catalog(ctx)).map((model) => model.id), ['gpt-6.1-sol']);
+  assert.deepEqual((await catalog(ctx)).map((model) => model.id), ['deepseek-v4.1-flash']);
 
   const modelError = makeContext({ models: [rawOpenAi()], providers: [provider('openai')] });
   modelError.ctx.model.list = async () => { throw new Error('model service down'); };

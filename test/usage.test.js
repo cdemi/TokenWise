@@ -20,7 +20,6 @@ const codexRecord = (overrides = {}) => ({
   fetchedAt: NOW - 30_000,
   planLabel: 'plus',
   accountLabel: 'private-account-label',
-  accountSource: 'codex-cli',
   usage: {
     windows: {
       weekly: {
@@ -300,6 +299,34 @@ test('snapshot failure records stay failed and keep configured status', async ()
     { providerId: 'codex', ok: false, configured: true, fetchedAt: NOW - 30_000, usage: null },
     { providerId: 'claude', ok: false, configured: false, fetchedAt: NOW - 10_000, usage: null },
   ]);
+});
+
+test('a restamped native Claude cooldown response still ages from the quota sample', async () => {
+  const raw = {
+    providerId: 'claude', configured: true, ok: true, fetchedAt: NOW,
+    accountSource: 'claude-code',
+    usage: { windows: {
+      '5h': { usedPercent: 10, resetAt: NOW + 60_000, resetAfterSeconds: 421, windowSeconds: FIVE_HOURS },
+    } },
+  };
+  for (const selection of [undefined, '1a2b3c4d5e6f7890']) {
+    const [expired] = await readUsage({ snapshot: [{ ...raw, selection }], now: NOW });
+    assert.equal(expired.ok, false);
+  }
+  raw.usage.windows['5h'].resetAfterSeconds = 61;
+  const [fresh] = await readUsage({ snapshot: [raw], now: NOW });
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.fetchedAt, NOW - 1_000);
+});
+
+test('known account-switching quota fallbacks cannot authorize the active subscription', async () => {
+  for (const [providerId, accountSource] of [['codex', 'codex-cli'], ['claude', 'claude-env']]) {
+    const [report] = await readUsage({ now: NOW, snapshot: [{
+      providerId, accountSource, ok: true, configured: true, fetchedAt: NOW,
+      usage: { windows: { '5h': { remainingPercent: 90, resetAt: NOW + 60_000 } } },
+    }] });
+    assert.equal(report.ok, false);
+  }
 });
 
 test('snapshot rejects filenames and malformed snapshot containers without fetching', async () => {
@@ -749,4 +776,20 @@ test('live mode accepts localhost and IPv6 loopback hosts', async () => {
     });
     assert.deepEqual(result, []);
   }
+});
+
+test('a live read limited to one provider still re-reads the configured list but only that meter', async () => {
+  const urls = [];
+  const now = Date.now();
+  const fetchImpl = async url => {
+    urls.push(new URL(url).pathname);
+    const body = url.endsWith('/providers') ? { providers: ['codex', 'claude', 'opencode-go'] } : {
+      providerId: 'claude', ok: true, configured: true, fetchedAt: now,
+      usage: { windows: { '5h': { remainingPercent: 50, resetAt: now + 60_000, windowSeconds: 18_000 } } },
+    };
+    return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+  };
+  const records = await readUsage({ baseUrl: 'http://127.0.0.1:3000', fetchImpl, now: () => now, only: ['claude'] });
+  assert.deepEqual(urls, ['/api/quota/providers', '/api/quota/claude']);
+  assert.deepEqual(records.map(record => [record.providerId, record.ok]), [['claude', true]]);
 });

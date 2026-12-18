@@ -408,7 +408,8 @@ function evaluateWhen(when, date) {
 }
 
 function goMultiplier(item, date) {
-  const entries = Array.isArray(item?.cost?.multipliers) ? item.cost.multipliers : [];
+  const advertised = item?.multipliers ?? item?.cost?.multipliers;
+  const entries = Array.isArray(advertised) ? advertised : [];
   const parsed = [];
   for (const entry of entries) {
     if (!entry || typeof entry !== 'object') continue;
@@ -554,14 +555,10 @@ export async function enrich(
     const copy = { ...model };
 
     if (isGoProvider(copy.provider)) {
-      if (goData) {
-        const official = goMetadata(goData, copy.id, date);
-        if (official?.price) copy.price = { ...official.price };
-        if (official?.multiplier !== undefined) copy.multiplier = official.multiplier;
-      } else {
-        const fallback = modelsDevPrice(modelsDevData, copy);
-        if (fallback) copy.price = { ...fallback };
-      }
+      const official = goMetadata(goData, copy.id, date);
+      const price = goData ? official?.price : modelsDevPrice(modelsDevData, copy);
+      if (price) copy.price = { ...price };
+      if (official?.multiplier !== undefined) copy.multiplier = official.multiplier;
     } else {
       const price = modelsDevPrice(modelsDevData, copy);
       if (price) copy.price = { ...price };

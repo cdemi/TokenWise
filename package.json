@@ -1,20 +1,43 @@
 {
-  "name": "tokenwise",
+  "name": "@cdemi/tokenwise",
   "version": "0.1.0",
   "description": "Subscription-aware model routing for OpenCode",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cdemi/TokenWise.git"
+  },
+  "homepage": "https://github.com/cdemi/TokenWise",
+  "bugs": {
+    "url": "https://github.com/cdemi/TokenWise/issues"
+  },
   "exports": {
     ".": "./src/plugin.js"
   },
   "bin": {
-    "tokenwise": "./bin/tokenwise.js"
+    "tokenwise": "bin/tokenwise.js"
   },
-  "files": ["src", "bin"],
+  "files": [
+    "src",
+    "bin",
+    "docs",
+    "examples",
+    "e2e",
+    "test",
+    "CONTRIBUTING.md"
+  ],
   "engines": {
     "node": ">=22",
     "opencode": "2.5.1"
   },
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "build": "npm pack --dry-run",
+    "test:e2e": "node e2e/setup.js && node e2e/opencode.js"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "registry": "https://registry.npmjs.org/"
   }
 }

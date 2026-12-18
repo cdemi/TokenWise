@@ -1,4 +1,5 @@
 import { clamp, effortOf, inferTask, scoreRoute, supportsReasoning } from './scoring.js';
+import { isBillingWindow, MAX_USAGE_AGE_MS } from './usage.js';
 
 const usageProvider = new Map([
   ['openai', 'codex'],
@@ -18,7 +19,7 @@ const dateLimit = 8.64e15;
 // The unknown price is a score prior in USD per million tokens, never billing.
 // maxAlternatives limits eligible alternatives (one per model), not rejections.
 const policyDefaults = {
-  maxUsageAgeMs: 5 * minute,
+  maxUsageAgeMs: MAX_USAGE_AGE_MS,
   reservePercent: 5,
   routineReservePercent: 20,
   complexReservePercent: 15,
@@ -47,30 +48,59 @@ function optionsFor(policy) {
   for (const key of ['reservePercent', 'routineReservePercent', 'complexReservePercent', 'leadReservePercent']) {
     options[key] = clamp(options[key], 0, 100);
   }
+  // The usage reader enforces a hard 5-minute cap; a policy can only tighten it.
+  options.maxUsageAgeMs = Math.min(options.maxUsageAgeMs, MAX_USAGE_AGE_MS);
   // An unknown price must never be treated as free, even under a custom policy.
   if (options.unknownPriceUsdPerMillion === 0) options.unknownPriceUsdPerMillion = policyDefaults.unknownPriceUsdPerMillion;
   return options;
 }
 
-function isCredit(key, window) {
-  const topUp = /credit|balance|overage|extra.?usage|pay.?as.?you.?go/i;
-  return topUp.test(key) || topUp.test(typeof window?.kind === 'string' ? window.kind : '');
-}
-
-function quotaWindows(windows, scope, result) {
+function quotaWindows(providerId, windows, scope, result) {
   for (const [key, window] of Object.entries(windows ?? {})) {
-    if (!isCredit(key, window)) result.set(`${scope} ${key}`, window);
+    if (!isBillingWindow(providerId, key, window)) result.set(`${scope} ${key}`, window);
   }
 }
 
-function extractWindows(usage, modelId) {
+function claudeQuotaName(value) {
+  return typeof value === 'string' ? value.toLowerCase().trim()
+    .replace(/\s*(?:\[1m\]|\(1m(?: context)?\))$/, '')
+    .replace(/^claude[\s-]+/, '').replace(/[^a-z0-9]+/g, '-') : '';
+}
+
+function matchesModelWindow(providerId, key, model) {
+  if (key === model.id) return true;
+  // OpenChamber's Claude adapter keys weekly_scoped limits by display_name,
+  // while Claude Code supplies independent aliases as model IDs.
+  if (providerId !== 'claude') return false;
+  const scoped = claudeQuotaName(key);
+  if (!scoped) return false;
+  return [model.name, model.id].map(claudeQuotaName).some(name =>
+    name === scoped || (/^(?:opus|sonnet|haiku|fable)$/.test(scoped) && name.startsWith(`${scoped}-`)));
+}
+
+function ambiguousClaudeScope(key, model) {
+  const identity = claudeQuotaName(model.name) || claudeQuotaName(model.id);
+  const familyAndVersion = /^(opus|sonnet|haiku|fable)(?:-(\d+-\d+))?(?:-|$)/;
+  const scope = familyAndVersion.exec(claudeQuotaName(key));
+  const candidate = familyAndVersion.exec(identity);
+  // An alias (such as `default`) or an unrecognized scope name cannot be shown
+  // to be unrelated, so the scoped limit may apply and the route fails closed.
+  if (!scope || !candidate) return true;
+  if (scope[1] !== candidate[1]) return false;
+  return !scope[2] || !candidate[2] || scope[2] === candidate[2];
+}
+
+function extractWindows(providerId, usage, model) {
   if (!record(usage) || !record(usage.windows) || (usage.models !== undefined && !record(usage.models))) return null;
   const result = new Map();
-  quotaWindows(usage.windows, 'provider', result);
-  if (usage.models && Object.hasOwn(usage.models, modelId)) {
-    const model = usage.models[modelId];
-    if (!record(model?.windows)) return null;
-    quotaWindows(model.windows, 'model', result);
+  quotaWindows(providerId, usage.windows, 'provider', result);
+  for (const [key, scope] of Object.entries(usage.models ?? {})) {
+    if (!matchesModelWindow(providerId, key, model)) {
+      if (providerId === 'claude' && ambiguousClaudeScope(key, model)) return null;
+      continue;
+    }
+    if (!record(scope?.windows)) return null;
+    quotaWindows(providerId, scope.windows, key === model.id ? 'model' : `model ${key}`, result);
   }
   return result;
 }
@@ -81,13 +111,13 @@ function usableWindow(window) {
     && (window.windowSeconds == null || (Number.isFinite(window.windowSeconds) && window.windowSeconds > 0));
 }
 
-function previousWindows(history, providerId, modelId, current, options) {
+function previousWindows(history, providerId, model, current, options) {
   const previous = new Map();
   for (const sample of history) {
     if (sample?.providerId !== providerId || sample.ok !== true || sample.configured !== true || !timestamp(sample.fetchedAt)) continue;
     const age = current.fetchedAt - sample.fetchedAt;
     if (age <= 0) continue;
-    const windows = extractWindows(sample.usage, modelId);
+    const windows = extractWindows(providerId, sample.usage, model);
     if (windows === null) continue;
     for (const [label, window] of windows) {
       if (!usableWindow(window) || sample.fetchedAt >= window.resetAt) continue;
@@ -160,9 +190,12 @@ function quotaFor(model, current, history, task, options, now) {
     return { failures: [reason('Subscription usage is stale or has an invalid timestamp; refresh usage.')] };
   }
 
-  const windows = extractWindows(current.usage, model.id);
+  if (current.providerId === 'claude' && Object.hasOwn(current.usage?.windows ?? {}, 'extra_usage')) {
+    return { failures: [reason('Claude reports that extra usage is enabled; disable it before routing.')] };
+  }
+  const windows = extractWindows(current.providerId, current.usage, model);
   if (windows === null) return { failures: [reason('Subscription quota windows are unknown; refresh usage.')] };
-  const previous = previousWindows(history, current.providerId, model.id, current, options);
+  const previous = previousWindows(history, current.providerId, model, current, options);
   const labels = new Set(windows.keys());
   for (const [label, { last }] of previous) {
     if (last.window.resetAt > now) labels.add(label);
@@ -220,7 +253,9 @@ function modelFailures(model, ref, task, subscriptions, excluded, variants, reas
     failures.push(reason(`A context capacity of at least ${task.context} tokens is not confirmed.`));
   }
   if (task.reasoning && !reasoningCapable) failures.push(reason('Required reasoning support is not confirmed.'));
-  if (ref.variant !== undefined && !variants.includes(ref.variant)) failures.push(reason('Requested variant is not advertised by this model.'));
+  if (ref.variant !== undefined && ref.variant !== 'default' && !variants.includes(ref.variant)) {
+    failures.push(reason('Requested variant is not advertised by this model.'));
+  }
   return failures;
 }
 
@@ -279,6 +314,7 @@ export function decide({
   policy = {},
   override,
   exclude = [],
+  providerCooldowns = {},
   now = Date.now(),
 } = {}) {
   const requirements = inferTask(prompt, task ?? {});
@@ -314,7 +350,7 @@ export function decide({
     if (override != null && key !== routeKey(override)) continue;
     const ref = { providerID: model.provider, id: model.id };
     if (override?.variant !== undefined) ref.variant = override.variant;
-    const variants = [...new Set(list(model.variants).filter(variantName))];
+    const variants = [...new Set(list(model.variants).filter(variant => variantName(variant) && variant !== 'default'))];
     const reasoningCapable = supportsReasoning(model, variants);
     const failures = modelFailures(model, ref, requirements, subscriptions, excluded, variants, reasoningCapable, now);
     if (duplicates.has(key)) failures.push(reason('Conflicting records exist for this model in the trusted catalog.'));
@@ -329,15 +365,18 @@ export function decide({
     const speedAlias = baseId !== model.id && catalog.has(routeKey({ ...ref, id: baseId }));
     // Unknown or unnamed variants never become an invented route. With no
     // advertised variants the caller uses the provider's default behavior.
-    const efforts = ref.variant !== undefined ? [ref.variant] : variants.length ? variants : [undefined];
+    const efforts = ref.variant === 'default' ? [undefined]
+      : ref.variant !== undefined ? [ref.variant] : variants.length ? variants : [undefined];
     for (const variant of efforts) {
-      const candidate = variant === undefined ? ref : { ...ref, variant };
+      const candidate = variant === undefined ? { providerID: ref.providerID, id: ref.id } : { ...ref, variant };
       const blockers = [...(quota.failures ?? [])];
       if (requirements.reasoning && effortOf(variant) === 0) {
         blockers.push(reason('This variant disables required reasoning.'));
       }
-      const cooldownUntil = activeCooldown(related, variant, now);
-      if (cooldownUntil !== undefined) {
+      const providerCooldown = providerCooldowns?.[model.provider];
+      const cooldownUntil = Math.max(activeCooldown(related, variant, now) ?? 0,
+        timestamp(providerCooldown) ? providerCooldown : 0);
+      if (cooldownUntil > now) {
         blockers.push(reason(`Observed route cooldown is active until ${new Date(cooldownUntil).toISOString()}.`, cooldownUntil));
       }
       if (blockers.length) {
