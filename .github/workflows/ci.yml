@@ -71,6 +71,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history and tags are needed to build the release changelog.
+          fetch-depth: 0
       - name: Set up Node.js for publishing
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -210,10 +213,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
           VERSION: ${{ steps.version.outputs.version }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "GitHub release $TAG already exists; skipping."
           else
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes "TokenWise $VERSION"
+            NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+            node .github/scripts/release-notes.mjs \
+              --tag "$TAG" --version "$VERSION" --sha "$GITHUB_SHA" \
+              --repo "$GITHUB_REPOSITORY" --server-url "$GITHUB_SERVER_URL" \
+              --out "$NOTES_FILE"
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file "$NOTES_FILE"
           fi

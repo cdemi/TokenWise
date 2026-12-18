@@ -43,7 +43,7 @@
     "opencode": "2.5.1"
   },
   "scripts": {
-    "test": "node --test test/*.test.js",
+    "test": "node --test test/*.test.js .github/scripts/*.test.js",
     "build": "npm pack --dry-run",
     "test:e2e": "node e2e/setup.js && node e2e/opencode.js"
   },
