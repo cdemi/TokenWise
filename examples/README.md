@@ -14,17 +14,11 @@ confirmed subscriptions, and no live model or account data.
   `data.models` with array `cost`).
 - [`make-request.mjs`](make-request.mjs) — prints a fresh synthetic JSON request
   to stdout using the current clock for all snapshot and reset timestamps. It
-  reads no config, makes no network calls, and never stores credentials:
-  - `node examples/make-request.mjs usage` prints a `usage.read` envelope;
-  - `node examples/make-request.mjs route` prints a route request with a
-    normalized `models` array and fresh `usageRead`;
-  - `node examples/make-request.mjs bridge` (default) prints a combined
-    `modelsSearch` + `usageRead` request for the OpenChamber bridge.
+  reads no config, makes no network calls, and includes both `modelsSearch`
+  and `usageRead` for replay on the CLI. The plugin always gets live quota
+  from OpenChamber Settings → General → Usage limits (the agent usage tool).
 - [`feedback.json`](feedback.json) — synthetic explicit outcome feedback payload
   for `tokenwise feedback`; `at` is omitted so the CLI records the current time.
-- [`openchamber-bridge.md`](openchamber-bridge.md) — how the OpenChamber lead
-  bridge passes tool JSON to the CLI, exit codes, demo mode, and
-  feedback/explain usage.
 
 `make-request.mjs` replaces stored usage snapshots so no checked-in example
 depends on a stale timestamp. Generated snapshots are fresh when printed and
@@ -35,15 +29,17 @@ state, no user config read, no dispatch):
 
 ```bash
 printf '{"prompt":"Summarize the release notes"}\n' | node bin/tokenwise.js route --demo --pretty
-node examples/make-request.mjs bridge | node bin/tokenwise.js route --demo --pretty
 ```
 
-The generated bridge request also works with a user-owned config that lists
-only confirmed subscriptions (the checked-in `tokenwise.config.json` is
-intentionally empty and blocks routing):
+Replay a synthetic request with the example config. Its empty subscriptions
+list deliberately returns `blocked` (exit 2). To try an eligible route, pass
+a private copy with a confirmed subscription. Use temporary state to keep
+synthetic readings separate from your history:
 
 ```bash
-node examples/make-request.mjs route | node bin/tokenwise.js route --config /path/to/tokenwise-config.json --pretty
+state=$(mktemp -d)
+node examples/make-request.mjs | node bin/tokenwise.js route --config examples/tokenwise.config.json --state-dir "$state" --pretty
+rm -rf "$state"
 ```
 
 Record an explicit outcome in a private temporary state directory (no model
@@ -52,8 +48,8 @@ call or network access):
 ```bash
 state=$(mktemp -d)
 chmod 700 "$state"
-node bin/tokenwise.js feedback --state-dir "$state" < examples/feedback.json
+node bin/tokenwise.js feedback --config examples/tokenwise.config.json --state-dir "$state" < examples/feedback.json
 rm -rf "$state"
 ```
 
-See [openchamber-bridge.md](openchamber-bridge.md), [architecture.md](../docs/architecture.md), and [handover.md](../docs/handover.md) for details and recovery guidance.
+See [architecture.md](../docs/architecture.md) and [handover.md](../docs/handover.md) for details and recovery guidance.

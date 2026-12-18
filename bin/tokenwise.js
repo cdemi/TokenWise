@@ -46,7 +46,7 @@ function redact(text) {
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [redacted]')
     .replace(/\b(?:sk|pk|rk|ghp|gho|ghu|github_pat|xox[abpr])[-_][A-Za-z0-9_-]{8,}/gi, '[redacted]')
     .replace(/([?&](?:api[_-]?key|key|token|secret|access_token)=)[^&\s]+/gi, '$1[redacted]')
-    .replace(/\b([A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password)[A-Za-z0-9_-]*\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]');
+    .replace(/\b(?!tokenwise:)([A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password)[A-Za-z0-9_-]*\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]');
   return result.length > MAX_ERROR_CHARS ? `${result.slice(0, MAX_ERROR_CHARS)}…` : result;
 }
 
@@ -88,7 +88,7 @@ function parseJsonInput(text) {
 function parseArgs(argv) {
   const flags = {
     config: undefined, stateDir: undefined, demo: false, pretty: false, help: false, version: false,
-    baseUrl: undefined, yes: false, noEnrichment: false, json: false, managed: false, providers: undefined,
+    yes: false, noEnrichment: false, json: false, providers: undefined,
   };
   const positional = [];
   let command;
@@ -112,18 +112,11 @@ function parseArgs(argv) {
       flags.noEnrichment = true;
     } else if (argument === '--json') {
       flags.json = true;
-    } else if (argument === '--managed') {
-      flags.managed = true;
     } else if (argument === '--providers' || argument.startsWith('--providers=')) {
       const value = argument === '--providers' ? argv[++index] : argument.slice('--providers='.length);
       if (!nonEmptyString(value) || value.includes('\0')) throw new CliError('usage_error', '--providers requires a comma-separated list such as openai,claude-agent');
       if (flags.providers !== undefined) throw new CliError('usage_error', '--providers may only be provided once');
       flags.providers = value.split(',').map(item => item.trim()).filter(Boolean);
-    } else if (argument === '--base-url' || argument.startsWith('--base-url=')) {
-      const value = argument === '--base-url' ? argv[++index] : argument.slice('--base-url='.length);
-      if (!nonEmptyString(value) || value.includes('\0')) throw new CliError('usage_error', '--base-url requires a loopback URL such as http://127.0.0.1:3000');
-      if (flags.baseUrl !== undefined) throw new CliError('usage_error', '--base-url may only be provided once');
-      flags.baseUrl = value;
     } else if (argument === '--config' || argument.startsWith('--config=')) {
       const value = argument === '--config' ? argv[++index] : argument.slice('--config='.length);
       if (!nonEmptyString(value) || value.includes('\0')) throw new CliError('usage_error', '--config requires a file path');
@@ -150,13 +143,13 @@ function parseArgs(argv) {
 function generalHelp() {
   return `TokenWise CLI — one-command setup, routing dry runs and explicit outcome feedback.
 
-Quick start (needs a running OpenChamber with your subscription connected):
-  tokenwise install            Detect subscriptions, write config, register plugin.
+Quick start — enable the agent usage tool in OpenChamber Settings → General → Usage limits (the agent usage tool):
+  tokenwise install            Detect or choose subscriptions and register the plugin.
   tokenwise doctor             Check config and quota readiness (read-only).
   tokenwise uninstall          Remove only the plugin registration.
 
 Usage:
-  tokenwise install [--base-url <url> | --managed] [--providers <ids>] [--yes] [--no-enrichment] [--json]
+  tokenwise install [--providers <ids>] [--yes] [--no-enrichment] [--json]
   tokenwise doctor [--json]
   tokenwise uninstall [--json]
   tokenwise route [options] < request.json
@@ -166,8 +159,8 @@ Usage:
   tokenwise --version
 
 Commands:
-  install   See "tokenwise help install". Exit 0 ready (or managed and pending
-            its first in-OpenChamber check), 2 installed but no usable quota,
+  install   See "tokenwise help install". Exit 0 ready or pending a first
+            check in OpenChamber, 2 installed but no usable quota,
             1 error (nothing partial is written before confirmation).
   doctor    Exit 0 ready, 2 not ready, 3 pending (managed quota can only be
             verified inside OpenChamber), 1 error. Never changes anything.
@@ -207,23 +200,14 @@ The CLI never invokes a model, runs a shell, or starts a daemon.
 }
 
 function installHelp() {
-  return `Usage: tokenwise install [--base-url <url> | --managed] [--providers <ids>] [--yes]
+  return `Usage: tokenwise install [--providers <ids>] [--yes]
                          [--no-enrichment] [--config <path>] [--json]
 
-Detects the OpenChamber quota host (--base-url, TOKENWISE_BASE_URL, your config,
-else http://127.0.0.1:3000; loopback only) and enables the subscriptions that
-report fresh quota: Codex -> openai, Claude -> claude-agent, OpenCode Go ->
-opencode-go (exact deepseek-v4.1-flash only). Providers with extra usage/overage
-active are never enabled.
-
-Managed OpenChamber: with no source given, install prefers OpenChamber's managed
-usage channel when this shell has it. If the default host is unreachable and you
-are at a terminal, it offers managed setup. --managed installs it explicitly
-(quotaSource "managed") for ALL three recognized providers, or only those in
---providers openai,claude-agent,opencode-go; quota cannot be checked from a
-plain shell, so the install reports "pending" until TokenWise's first in-
-OpenChamber check. Prerequisite: enable OpenChamber's Agent usage tool.
---providers also narrows which detected providers are enabled in other modes.
+Enable the agent usage tool in OpenChamber Settings → General → Usage limits (the agent usage tool). TokenWise detects
+subscriptions through it when available. In a plain terminal, choose provider
+IDs interactively or supply --providers openai,claude-agent,opencode-go (only
+include your subscriptions). Quota verification is pending until the first
+tokenwise: prompt in OpenChamber. OpenCode Go allows only deepseek-v4.1-flash.
 
 Before enabling a NEW subscription you confirm once that paid overage, extra
 usage and credits are OFF (--yes asserts this in automation). A rerun with
@@ -232,13 +216,11 @@ policy.subscriptions list unless --providers names the additions. TokenWise
 cannot verify or change billing settings.
 
 Writes ~/.config/tokenwise/config.json (or $XDG_CONFIG_HOME/tokenwise, or
---config/TOKENWISE_CONFIG) atomically with mode 600, never overwriting a file it
-cannot parse; existing keys and subscriptions are preserved. New configs enable
+--config/TOKENWISE_CONFIG) atomically, creating new files with mode 600 and
+preserving existing subscriptions and settings. New configs enable
 public pricing enrichment (anonymous fetches of public model prices from
 models.dev and opencode.ai); --no-enrichment opts out. Then registers the plugin
-in your user-level OpenCode config. Auth for a protected host is read from
-TOKENWISE_CLIENT_TOKEN or TOKENWISE_COOKIE and is never printed or stored; the
-OpenCode/OpenChamber server process needs the same variable.
+in the user plugin directory for OpenChamber's managed OpenCode instance.
 `;
 }
 
@@ -247,7 +229,9 @@ function doctorHelp() {
 
 Read-only check of Node, your TokenWise config, and quota readiness for each
 enabled subscription, plus plugin registration. Exit 0 ready, 2 not ready, 3 pending
-(managed quota is verifiable only inside OpenChamber), 1 error. Prints no secrets.
+(quota is verifiable only inside OpenChamber), 1 error. Enable the agent usage
+tool in OpenChamber Settings → General → Usage limits (the agent usage tool).
+Prints no secrets.
 `;
 }
 
@@ -266,6 +250,8 @@ Reads one JSON request from stdin and calls the TokenWise router dry-run.
 Required: prompt and models (or modelsSearch with an OpenChamber models.search
 result, or --demo for synthetic models). Optional: task, override, exclude,
 sessionID, and usageRead/usage/snapshot (an OpenChamber usage.read result).
+Include usageRead for offline replay without pricing enrichment; otherwise
+live quota requires OpenChamber Settings → General → Usage limits (the agent usage tool).
 
 Exit 0 for a route, exit 2 for blocked with the router JSON on stdout (retryAt
 included when reported), exit 1 for errors with sanitized JSON on stderr.
@@ -634,7 +620,8 @@ async function optionsFromRuntime(runtime, parsed, snapshot) {
   if (parsed.flags.stateDir !== undefined) adjusted.stateDir = parsed.flags.stateDir;
   if (snapshot !== undefined) {
     adjusted.snapshot = snapshot;
-    delete adjusted.snapshotFile;
+    adjusted.enrichment = false;
+    delete adjusted.aaKey;
   }
   return adjusted;
 }
@@ -742,11 +729,11 @@ async function runFeedback(parsed) {
   return EXIT_OK;
 }
 
-async function askYesNo(question) {
+async function ask(question, output) {
   const { createInterface } = await import('node:readline/promises');
-  const readline = createInterface({ input: process.stdin, output: process.stdout });
+  const readline = createInterface({ input: process.stdin, output });
   try {
-    return /^y(?:es)?$/i.test((await readline.question(`${question} [y/N] `)).trim());
+    return (await readline.question(question)).trim();
   } finally {
     readline.close();
   }
@@ -766,8 +753,8 @@ async function runSetup(parsed) {
   const { command, flags } = parsed;
   if (parsed.positional.length > 0) throw new CliError('usage_error', `${command} does not accept positional arguments`);
   if (flags.demo || flags.stateDir !== undefined) throw new CliError('usage_error', `--demo and --state-dir are not supported by ${command}`);
-  if (command !== 'install' && (flags.baseUrl !== undefined || flags.yes || flags.noEnrichment || flags.managed || flags.providers !== undefined)) {
-    throw new CliError('usage_error', '--base-url, --yes, --no-enrichment, --managed and --providers are only supported by install');
+  if (command !== 'install' && (flags.yes || flags.noEnrichment || flags.providers !== undefined)) {
+    throw new CliError('usage_error', '--yes, --no-enrichment and --providers are only supported by install');
   }
   let setup;
   try {
@@ -778,11 +765,14 @@ async function runSetup(parsed) {
   const progress = flags.json ? process.stderr : process.stdout;
   const deps = { log: line => progress.write(`${redact(line)}\n`) };
   // Without --yes, the overage confirmation needs a real terminal; piped input never counts as consent.
-  if (command === 'install' && !flags.yes && process.stdin.isTTY && process.stdout.isTTY) deps.confirm = askYesNo;
+  if (command === 'install' && !flags.yes && process.stdin.isTTY && progress.isTTY) {
+    deps.chooseProviders = async () => (await ask('Provider IDs (comma-separated): ', progress)).split(',').map(id => id.trim()).filter(Boolean);
+    deps.confirm = async question => /^y(?:es)?$/i.test(await ask(`${question} [y/N] `, progress));
+  }
   try {
     const result = command === 'install'
       ? await setup.install({
-        baseUrl: flags.baseUrl, yes: flags.yes, managed: flags.managed, providers: flags.providers,
+        yes: flags.yes, providers: flags.providers,
         enrichment: flags.noEnrichment ? false : undefined,
       }, deps)
       : await setup[command]({}, deps);
@@ -813,9 +803,9 @@ async function main(argv) {
       process.stdout.write(helpFor(command));
       return EXIT_OK;
     }
-    if (!SETUP_COMMANDS.has(parsed.command) && (parsed.flags.baseUrl !== undefined || parsed.flags.yes
-      || parsed.flags.noEnrichment || parsed.flags.json || parsed.flags.managed || parsed.flags.providers !== undefined)) {
-      throw new CliError('usage_error', '--base-url, --yes, --no-enrichment, --managed, --providers and --json are only supported by install, doctor and uninstall');
+    if (!SETUP_COMMANDS.has(parsed.command) && (parsed.flags.yes
+      || parsed.flags.noEnrichment || parsed.flags.json || parsed.flags.providers !== undefined)) {
+      throw new CliError('usage_error', '--yes, --no-enrichment, --providers and --json are only supported by install, doctor and uninstall');
     }
     if (command === undefined) {
       command = process.stdin.isTTY ? 'help' : 'route';

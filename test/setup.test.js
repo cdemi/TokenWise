@@ -11,7 +11,11 @@ import { doctor, install, SetupError, uninstall } from '../src/setup.js';
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const CLI = join(ROOT, 'bin', 'tokenwise.js');
 const NOW = 1_760_000_000_000;
-const SECRET = 'secret-client-token-value-123';
+const SECRET = 'fixture-agent-token-value-123';
+const channel = {
+  OPENCHAMBER_AGENT_TOOL_URL: 'http://127.0.0.1:1234/api/openchamber/agent-tool',
+  OPENCHAMBER_AGENT_TOOL_TOKEN: SECRET,
+};
 
 async function tempDir(t) {
   const directory = await mkdtemp(join(tmpdir(), 'tokenwise-setup-'));
@@ -23,29 +27,14 @@ const window = { usedPercent: 20, remainingPercent: 80, windowSeconds: 18_000, r
 const quota = (providerId, windows = { '5h': window }, extra = {}) =>
   ({ providerId, ok: true, configured: true, fetchedAt: NOW, usage: { windows }, ...extra });
 
-/** Mock OpenChamber quota host: `records` maps quota provider id -> body. */
-function hostFetch(records, calls = []) {
+function agentFetch(records, calls = []) {
   return async (url, init) => {
-    const { pathname } = new URL(url);
-    calls.push({ pathname, headers: init?.headers });
-    const respond = body => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
-    if (pathname === '/api/quota/providers') return respond({ providers: Object.keys(records) });
-    const id = decodeURIComponent(pathname.replace('/api/quota/', ''));
-    return records[id] ? respond(records[id]) : { ok: false, status: 404, text: async () => '{}' };
+    calls.push({ url, ...init });
+    return Response.json({ schemaVersion: 1, action: 'usage.read', ok: true, data: { providers: Object.values(records) } });
   };
 }
 
-const downFetch = async () => { throw new Error('connect ECONNREFUSED'); };
-
-/** Managed channel stand-in: `records` = injected channel, otherwise unavailable like a plain shell. */
-const managedChannel = records => ({
-  async readManagedUsage() {
-    if (!records) throw new Error('no managed usage channel in this shell');
-    return records;
-  },
-});
-
-async function sandbox(t, { records = { codex: quota('codex') }, env = {}, registration, confirm, managed } = {}) {
+async function sandbox(t, { records = { codex: quota('codex') }, env = channel, registration, confirm } = {}) {
   const root = await tempDir(t);
   const calls = [];
   const registrations = [];
@@ -57,10 +46,9 @@ async function sandbox(t, { records = { codex: quota('codex') }, env = {}, regis
     env: { XDG_CONFIG_HOME: join(root, 'xdg'), ...env },
     homeDir: home,
     now: () => NOW,
-    fetchImpl: hostFetch(records, calls),
+    fetchImpl: agentFetch(records, calls),
     packageDir: '/opt/tokenwise',
     log: line => logs.push(line),
-    managed: managedChannel(managed),
     registration: registration ?? {
       async registerPlugin(args) {
         registrations.push(args);
@@ -111,7 +99,6 @@ test('install creates a private default config, registers the plugin, and asks o
   assert.equal(result.data.status, 'installed');
   assert.deepEqual(await readJson(box.configPath), {
     policy: { subscriptions: ['openai', 'claude-agent', 'opencode-go'] },
-    baseUrl: 'http://127.0.0.1:3000',
     enrichment: true,
   });
   assert.equal((await stat(box.configPath)).mode & 0o777, 0o600);
@@ -181,49 +168,10 @@ test('never enables providers with extra usage active, stale quota, no quota win
   assert.equal(onlyOverage.registrations.length, 0);
 });
 
-test('host and provider problems give actionable errors and write nothing', async t => {
-  const down = await sandbox(t);
-  down.deps.fetchImpl = downFetch;
-  const missingHost = await failure(install({ yes: true }, down.deps));
-  assert.equal(missingHost.code, 'host_unreachable');
-  assert.match(missingHost.hints.join('\n'), /--base-url/);
-  assert.match(missingHost.hints.join('\n'), /TOKENWISE_CLIENT_TOKEN|TOKENWISE_COOKIE/);
-
-  const none = await sandbox(t, { records: {} });
-  const noProviders = await failure(install({ yes: true }, none.deps));
-  assert.equal(noProviders.code, 'no_subscription');
-  assert.match(noProviders.hints.join('\n'), /not connected/);
-
-  for (const bad of ['http://example.com', 'http://127.0.0.1:3000/api', 'http://user:pw@127.0.0.1:3000', 'ftp://127.0.0.1', 'not a url']) {
-    const box = await sandbox(t);
-    const error = await failure(install({ yes: true, baseUrl: bad }, box.deps));
-    assert.equal(error.code, 'invalid_base_url', bad);
-    assert.equal(box.calls.length, 0, 'no request for an invalid or non-loopback base URL');
-    assert.ok(!error.message.includes('pw'), 'credentials are not echoed');
-  }
-});
-
-test('base URL precedence is flag, env, existing config, then default; loopback IPv6 and localhost are accepted', async t => {
-  const pick = async (options, env, config) => {
-    const box = await sandbox(t, { env });
-    if (config) {
-      await mkdir(join(box.root, 'xdg', 'tokenwise'), { recursive: true });
-      await writeFile(box.configPath, JSON.stringify(config), { mode: 0o600 });
-    }
-    await install({ yes: true, ...options }, box.deps);
-    assert.equal(new URL(box.calls[0].pathname, 'http://x').pathname, '/api/quota/providers');
-    return (await readJson(box.configPath)).baseUrl;
-  };
-  assert.equal(await pick({}, {}), 'http://127.0.0.1:3000');
-  assert.equal(await pick({}, {}, { baseUrl: 'http://localhost:4100' }), 'http://localhost:4100');
-  assert.equal(await pick({}, { TOKENWISE_BASE_URL: 'http://127.0.0.1:4200/' }, { baseUrl: 'http://localhost:4100' }), 'http://127.0.0.1:4200');
-  assert.equal(await pick({ baseUrl: 'http://[::1]:4300' }, { TOKENWISE_BASE_URL: 'http://127.0.0.1:4200' }), 'http://[::1]:4300');
-});
-
 test('existing config is preserved, only new subscriptions are added, and enrichment choices stand', async t => {
   const box = await sandbox(t, { records: { codex: quota('codex'), 'opencode-go': quota('opencode-go') }, confirm: true });
   await mkdir(join(box.root, 'xdg', 'tokenwise'), { recursive: true });
-  const original = { stateDir: join(box.root, 'state'), policy: { subscriptions: ['openai'], reserve: 1 }, baseUrl: 'http://127.0.0.1:3000/' };
+  const original = { stateDir: join(box.root, 'state'), policy: { subscriptions: ['openai'], reserve: 1 } };
   await writeFile(box.configPath, JSON.stringify(original), { mode: 0o640 });
 
   const result = await install({}, box.deps);
@@ -256,7 +204,7 @@ test('a brand-new config honours --no-enrichment and an existing subscription on
 
   const stale = await sandbox(t, { records: { codex: { ...quota('codex'), fetchedAt: NOW - 600_000 } } });
   await mkdir(join(stale.root, 'xdg', 'tokenwise'), { recursive: true });
-  await writeFile(stale.configPath, JSON.stringify({ policy: { subscriptions: ['openai'] }, baseUrl: 'http://127.0.0.1:3000' }), { mode: 0o600 });
+  await writeFile(stale.configPath, JSON.stringify({ policy: { subscriptions: ['openai'] } }), { mode: 0o600 });
   const before = await readFile(stale.configPath, 'utf8');
   const notReady = await install({}, stale.deps);
   assert.equal(notReady.exitCode, 2, 'no false ready');
@@ -270,6 +218,8 @@ test('unsafe, invalid, or unsupported existing configs are never overwritten', a
     ['not json', '{oops', 0o600, 'config_unsafe'],
     ['group-writable', '{}', 0o666, 'config_unsafe'],
     ['unsupported option', JSON.stringify({ headers: { Cookie: 'x' } }), 0o600, 'config_invalid'],
+    ['baseUrl config', JSON.stringify({ baseUrl: 'http://localhost:3000' }), 0o600, 'config_invalid'],
+    ['quotaSource config', JSON.stringify({ quotaSource: 'managed' }), 0o600, 'config_invalid'],
     ['unknown subscription', JSON.stringify({ policy: { subscriptions: ['paygo'] } }), 0o600, 'config_invalid'],
     ['not an object', '[]', 0o600, 'config_invalid'],
   ];
@@ -302,53 +252,11 @@ test('a config that appears during install is not clobbered', async t => {
     fetchImpl: async (...args) => {
       await mkdir(join(box.root, 'xdg', 'tokenwise'), { recursive: true });
       await writeFile(box.configPath, '{"policy":{"subscriptions":[]}}', { mode: 0o600 });
-      return hostFetch({ codex: quota('codex') })(...args);
+      return agentFetch({ codex: quota('codex') })(...args);
     },
   };
   assert.equal((await failure(install({ yes: true }, racing))).code, 'config_changed');
   assert.equal(await readFile(box.configPath, 'utf8'), '{"policy":{"subscriptions":[]}}');
-});
-
-test('snapshotFile configs are supported without any live request or added baseUrl', async t => {
-  const box = await sandbox(t);
-  const snapshotPath = join(box.root, 'usage.json');
-  await writeFile(snapshotPath, JSON.stringify({ providers: [quota('codex'), quota('claude')] }), { mode: 0o600 });
-  await mkdir(join(box.root, 'xdg', 'tokenwise'), { recursive: true });
-  await writeFile(box.configPath, JSON.stringify({ snapshotFile: snapshotPath, enrichment: false }), { mode: 0o600 });
-
-  const result = await install({ yes: true }, box.deps);
-  assert.equal(box.calls.length, 0);
-  assert.deepEqual(result.data.subscriptions, ['openai', 'claude-agent']);
-  assert.deepEqual(await readJson(box.configPath), {
-    snapshotFile: snapshotPath, enrichment: false, policy: { subscriptions: ['openai', 'claude-agent'] },
-  });
-  assert.equal(result.data.baseUrl, null);
-
-  const conflict = await failure(install({ yes: true, baseUrl: 'http://127.0.0.1:3000' }, box.deps));
-  assert.equal(conflict.code, 'config_conflict');
-
-  await rm(snapshotPath);
-  assert.equal((await failure(install({ yes: true }, box.deps))).code, 'snapshot_unreadable');
-});
-
-test('auth from the environment is sent to the host but never printed, logged, or stored', async t => {
-  const box = await sandbox(t, { env: { TOKENWISE_CLIENT_TOKEN: SECRET }, confirm: true });
-  const result = await install({}, box.deps);
-  assert.ok(box.calls.length > 0);
-  assert.ok(box.calls.every(call => call.headers.Authorization === `Bearer ${SECRET}`));
-  const everything = JSON.stringify([result, box.logs, await readFile(box.configPath, 'utf8'), box.confirmations]);
-  assert.ok(!everything.includes(SECRET));
-  assert.match(result.lines.join('\n'), /TOKENWISE_CLIENT_TOKEN.*server process/);
-
-  const cookie = await sandbox(t, { env: { TOKENWISE_COOKIE: 'session=abc123' } });
-  await install({ yes: true }, cookie.deps);
-  assert.equal(cookie.calls[0].headers.Cookie, 'session=abc123');
-
-  const both = await sandbox(t, { env: { TOKENWISE_COOKIE: 'a=b', TOKENWISE_CLIENT_TOKEN: SECRET } });
-  const error = await failure(install({ yes: true }, both.deps));
-  assert.equal(error.code, 'config_error');
-  assert.ok(!error.message.includes(SECRET));
-  assert.equal(both.calls.length, 0);
 });
 
 test('registration failures are reported without losing the written config, and a rerun recovers', async t => {
@@ -377,12 +285,11 @@ test('registration failures are reported without losing the written config, and 
 });
 
 const CMD = 'node /opt/tokenwise/bin/tokenwise.js';
-const SOLE_CONFIG = { policy: { subscriptions: ['openai'] }, baseUrl: 'http://127.0.0.1:3000' };
+const SOLE_CONFIG = { policy: { subscriptions: ['openai'] } };
 
 test('doctor is read-only and reports readiness, missing config, stale quota, and unconfigured sources', async t => {
   const box = await sandbox(t, {
     records: { codex: quota('codex'), claude: { ...quota('claude'), fetchedAt: NOW - 900_000 } },
-    env: { TOKENWISE_CLIENT_TOKEN: SECRET },
   });
   const missing = await doctor({}, box.deps);
   assert.equal(missing.exitCode, 2);
@@ -390,11 +297,10 @@ test('doctor is read-only and reports readiness, missing config, stale quota, an
     'guidance works without tokenwise on PATH');
   await assert.rejects(access(join(box.root, 'xdg')), 'doctor never creates anything');
 
-  await writeConfigFile(box, { policy: { subscriptions: ['openai', 'claude-agent'] }, baseUrl: 'http://127.0.0.1:3000' });
+  await writeConfigFile(box, { policy: { subscriptions: ['openai', 'claude-agent'] } });
   box.state.registered = true;
   const before = await readFile(box.configPath, 'utf8');
-  const loadOptions = async () => ({ ...(await readJson(box.configPath)), headers: { Authorization: `Bearer ${SECRET}` } });
-  const ready = await doctor({}, { ...box.deps, loadOptions });
+  const ready = await doctor({}, box.deps);
   assert.equal(ready.exitCode, 0);
   assert.match(ready.lines.join('\n'), /\[ok\] plugin registration: registered/);
   assert.match(ready.lines.join('\n'), /\[ok\] ChatGPT\/Codex \(openai\)/);
@@ -402,43 +308,41 @@ test('doctor is read-only and reports readiness, missing config, stale quota, an
   assert.match(ready.lines.at(-1), /Not verified here: .*model catalog.*provider permissions/s, 'no claim that routing is fully verified');
   assert.deepEqual(ready.data.verified, ['registration', 'quota']);
   assert.ok(ready.data.unverified.includes('model catalog'));
-  assert.ok(box.calls.every(call => call.headers.Authorization === `Bearer ${SECRET}`));
+  assert.equal(box.calls.length, 1);
+  assert.equal(box.calls[0].headers.authorization, `Bearer ${SECRET}`);
   assert.ok(!JSON.stringify(ready).includes(SECRET));
   assert.equal(await readFile(box.configPath, 'utf8'), before);
 
-  const allStale = await doctor({}, { ...box.deps, loadOptions, fetchImpl: hostFetch({ codex: { ...quota('codex'), fetchedAt: NOW - 900_000 } }) });
+  const allStale = await doctor({}, { ...box.deps, fetchImpl: agentFetch({ codex: { ...quota('codex'), fetchedAt: NOW - 900_000 } }) });
   assert.equal(allStale.exitCode, 2);
   assert.match(allStale.lines.join('\n'), /\[fail\] ChatGPT\/Codex/);
 
-  const hostDown = await doctor({}, { ...box.deps, loadOptions, fetchImpl: downFetch });
+  const hostDown = await doctor({}, { ...box.deps, fetchImpl: async () => { throw new Error(SECRET); } });
   assert.equal(hostDown.exitCode, 2);
-  assert.match(hostDown.lines.join('\n'), /\[fail\] quota source: Cannot read quota.*--base-url/s);
+  assert.match(hostDown.lines.join('\n'), /\[fail\] quota source: .*request failed.*Usage limits \(the agent usage tool\)/s);
+  assert.ok(!JSON.stringify(hostDown).includes(SECRET));
 
   const emptyPolicy = await sandbox(t);
-  await writeConfigFile(emptyPolicy, { policy: { subscriptions: [] }, baseUrl: 'http://127.0.0.1:3000' });
-  const empty = await doctor({}, { ...emptyPolicy.deps, loadOptions: async () => ({ policy: { subscriptions: [] }, baseUrl: 'http://127.0.0.1:3000' }) });
+  await writeConfigFile(emptyPolicy, { policy: { subscriptions: [] } });
+  const empty = await doctor({}, emptyPolicy.deps);
   assert.equal(empty.exitCode, 2);
   assert.match(empty.lines.join('\n'), /policy\.subscriptions is empty/);
 
-  const noSource = await doctor({}, { ...emptyPolicy.deps, loadOptions: async () => ({ policy: { subscriptions: ['openai'] } }) });
-  assert.equal(noSource.exitCode, 2);
-  assert.match(noSource.lines.join('\n'), /Neither baseUrl, a snapshot, nor quotaSource "managed"/);
 });
 
 test('doctor is not ready after uninstall or when registration cannot be verified, even with perfect quota', async t => {
   const box = await sandbox(t);
   await install({ yes: true }, box.deps);
-  const loadOptions = async () => readJson(box.configPath);
-  assert.equal((await doctor({}, { ...box.deps, loadOptions })).exitCode, 0);
+  assert.equal((await doctor({}, box.deps)).exitCode, 0);
 
   await uninstall({}, box.deps);
-  const afterUninstall = await doctor({}, { ...box.deps, loadOptions });
+  const afterUninstall = await doctor({}, box.deps);
   assert.equal(afterUninstall.exitCode, 2);
   assert.equal(afterUninstall.data.ready, false);
   assert.match(afterUninstall.lines.join('\n'), new RegExp(`\\[fail\\] plugin registration: TokenWise is not registered.*Run \`${CMD} install\``, 's'));
   assert.match(afterUninstall.lines.join('\n'), /\[ok\] ChatGPT\/Codex/, 'quota is still reported');
 
-  const unverifiable = await doctor({}, { ...box.deps, loadOptions, registration: {} });
+  const unverifiable = await doctor({}, { ...box.deps, registration: {} });
   assert.equal(unverifiable.exitCode, 2);
   assert.match(unverifiable.lines.join('\n'), /\[fail\] plugin registration: cannot verify/);
 });
@@ -462,7 +366,7 @@ test('quota that is discovered but not usable now is configurable yet never repo
     assert.match(result.lines.join('\n'), /Warning:.*not ready/);
 
     box.state.registered = true;
-    const report = await doctor({}, { ...box.deps, loadOptions: async () => readJson(box.configPath) });
+    const report = await doctor({}, box.deps);
     assert.equal(report.exitCode, 2, name);
     assert.match(report.lines.join('\n'), /\[fail\] ChatGPT\/Codex.*exhausted or below the reserve/, name);
     assert.doesNotMatch(report.lines.join('\n'), /^Ready:/m);
@@ -470,7 +374,7 @@ test('quota that is discovered but not usable now is configurable yet never repo
 
   // A tightened policy reserve is honoured.
   const reserve = await sandbox(t, { records: { codex: quota('codex', { '5h': { ...window, remainingPercent: 30, usedPercent: 70 } }) } });
-  await writeConfigFile(reserve, { policy: { subscriptions: ['openai'], reservePercent: 40 }, baseUrl: 'http://127.0.0.1:3000' });
+  await writeConfigFile(reserve, { policy: { subscriptions: ['openai'], reservePercent: 40 } });
   assert.equal((await install({ yes: true }, reserve.deps)).data.providers[0].state, 'waiting');
 });
 
@@ -494,7 +398,7 @@ test('reset-less, expired, or reset-unknown quota is never trusted, enabled, or 
     const rerun = await install({ yes: true }, existing.deps);
     assert.equal(rerun.exitCode, 2, name);
     assert.equal(rerun.data.providers[0].state, 'reset-unknown');
-    const report = await doctor({}, { ...existing.deps, loadOptions: async () => readJson(existing.configPath) });
+    const report = await doctor({}, existing.deps);
     assert.equal(report.exitCode, 2, name);
     assert.match(report.lines.join('\n'), /\[fail\] ChatGPT\/Codex.*missing or expired reset time/);
   }
@@ -530,19 +434,13 @@ test('--yes never widens an explicit subscription list; only --providers (or an 
   assert.match(interactive.logs.join('\n'), /adds to your existing subscription list \(ChatGPT\/Codex \(openai\)\)/);
 
   const empty = await sandbox(t, { records });
-  await writeConfigFile(empty, { policy: { subscriptions: [] }, baseUrl: 'http://127.0.0.1:3000' });
+  await writeConfigFile(empty, { policy: { subscriptions: [] } });
   const refused = await failure(install({ yes: true }, empty.deps));
   assert.equal(refused.code, 'no_subscription');
   assert.match(refused.hints.join('\n'), new RegExp(`${CMD} install --yes --providers`));
 });
 
-test('install guidance names a command that works without tokenwise on PATH', async t => {
-  const box = await sandbox(t);
-  box.deps.fetchImpl = downFetch;
-  const error = await failure(install({ yes: true }, box.deps));
-  assert.match(error.hints.join('\n'), new RegExp(`${CMD} install --base-url`));
-  assert.match(error.hints.join('\n'), new RegExp(`${CMD} install --managed --yes`));
-
+test('install guidance uses npx for installed packages and the checkout script otherwise', async t => {
   const ok = await sandbox(t, { records: { codex: quota('codex', { '5h': { ...window, remainingPercent: 0, usedPercent: 100 } }) } });
   const result = await install({ yes: true }, ok.deps);
   assert.match(result.lines.join('\n'), new RegExp(`${CMD} doctor`));
@@ -550,183 +448,68 @@ test('install guidance names a command that works without tokenwise on PATH', as
   const quoted = await install({ yes: true }, { ...spaced.deps, packageDir: '/opt/token wise' });
   assert.match(quoted.lines.join('\n'), /node "\/opt\/token wise\/bin\/tokenwise\.js" doctor/);
   assert.match((await uninstall({}, spaced.deps)).lines.join('\n'), new RegExp(`${CMD} install`));
+
+  const installed = await sandbox(t, { records: { codex: quota('codex', { '5h': { ...window, remainingPercent: 0, usedPercent: 100 } }) } });
+  const installedDeps = { ...installed.deps, packageDir: '/usr/local/lib/node_modules/@cdemi/tokenwise' };
+  const installedOutput = (await install({ yes: true }, installedDeps)).lines.join('\n');
+  assert.match(installedOutput, /`npx @cdemi\/tokenwise doctor`/);
+  assert.doesNotMatch(installedOutput, /node \/usr\/local\/lib\/node_modules/);
+  assert.match((await uninstall({}, installedDeps)).lines.join('\n'), /npx @cdemi\/tokenwise install/);
 });
 
 test('doctor flags overage and mentions fresh providers that are not enabled', async t => {
   const box = await sandbox(t, {
     records: { codex: quota('codex'), claude: quota('claude', { '5h': window, extra_usage: { remainingPercent: null, resetAt: null, windowSeconds: null } }) },
   });
-  await writeConfigFile(box, { policy: { subscriptions: ['claude-agent'] }, baseUrl: 'http://127.0.0.1:3000' });
+  await writeConfigFile(box, { policy: { subscriptions: ['claude-agent'] } });
   box.state.registered = true;
-  const report = await doctor({}, { ...box.deps, loadOptions: async () => ({ policy: { subscriptions: ['claude-agent'] }, baseUrl: 'http://127.0.0.1:3000' }) });
+  const report = await doctor({}, box.deps);
   assert.equal(report.exitCode, 2);
   assert.match(report.lines.join('\n'), /\[fail\] Claude.*overage/);
   assert.match(report.lines.join('\n'), /\[warn\] ChatGPT\/Codex.*not enabled/);
 });
 
-// ---- managed OpenChamber usage channel ----
-
-const MANAGED_RECORDS = [quota('codex'), quota('claude')];
-
-test('explicit --managed in a plain shell installs a pending, secret-free managed config for all three providers', async t => {
-  const box = await sandbox(t, { env: { TOKENWISE_CLIENT_TOKEN: SECRET } });
-  const result = await install({ managed: true, yes: true }, box.deps);
-  assert.deepEqual(await readJson(box.configPath), {
-    quotaSource: 'managed',
-    policy: { subscriptions: ['openai', 'claude-agent', 'opencode-go'] },
-    enrichment: true,
-  });
-  assert.equal(box.calls.length, 0, 'no live host is contacted in managed mode');
+test('a plain terminal requires explicit provider selection and one overage confirmation', async t => {
+  const box = await sandbox(t, { env: {}, confirm: true });
+  box.deps.chooseProviders = async () => ['claude-agent'];
+  assert.equal((await failure(install({ yes: true }, box.deps))).code, 'providers_required');
+  await assert.rejects(access(box.configPath));
+  assert.deepEqual(box.registrations, []);
+  const result = await install({}, box.deps);
   assert.equal(result.exitCode, 0);
-  assert.equal(result.data.status, 'installed');
+  assert.deepEqual(result.data.subscriptions, ['claude-agent']);
+  assert.equal(result.data.ready, false);
   assert.equal(result.data.quota, 'pending');
-  assert.equal(result.data.ready, false, 'never claims verified quota from a plain shell');
-  const text = result.lines.join('\n');
-  assert.match(text, /installed, but quota is NOT verified yet/);
-  assert.match(text, /Agent usage tool \(usage\.read\)/);
-  assert.match(text, /\[quota unverified\]/);
-  assert.match(text, /first routed prompt/);
-  assert.ok(!(await readFile(box.configPath, 'utf8')).includes(SECRET));
-  assert.ok(!JSON.stringify([result, box.logs]).includes(SECRET));
-  assert.equal(box.confirmations.length, 0, '--yes asserts the overage confirmation in managed mode');
-
-  const rerun = await install({ managed: true }, { ...box.deps, confirm: async () => assert.fail('no question on idempotent rerun') });
-  assert.equal(rerun.data.configChanged, false);
-  assert.equal(rerun.data.quota, 'pending');
+  assert.match(result.lines.join('\n'), /pending until the first tokenwise: prompt in OpenChamber/);
+  assert.equal(box.confirmations.length, 1);
+  assert.match(box.confirmations[0], /overage.*OFF.*Claude/);
+  assert.deepEqual(box.calls, []);
+  const check = await doctor({}, box.deps);
+  assert.equal(check.exitCode, 3);
+  assert.deepEqual(check.data.verified, ['registration']);
+  assert.match(check.lines.join('\n'), /OpenChamber Settings → General → Usage limits \(the agent usage tool\)/);
+  const again = await install({ yes: true }, box.deps);
+  assert.deepEqual(again.data.subscriptions, ['claude-agent']);
+  assert.equal(again.data.configChanged, false);
+  const added = await install({ yes: true, providers: ['opencode-go'] }, box.deps);
+  assert.deepEqual(added.data.subscriptions, ['claude-agent', 'opencode-go']);
 });
 
-test('--providers narrows managed installs; managed without --yes needs one explicit confirmation', async t => {
-  const narrow = await sandbox(t);
-  const result = await install({ managed: true, yes: true, providers: ['openai', 'claude-agent'] }, narrow.deps);
-  assert.deepEqual(result.data.subscriptions, ['openai', 'claude-agent']);
-  assert.deepEqual((await readJson(narrow.configPath)).policy, { subscriptions: ['openai', 'claude-agent'] });
-
-  const refused = await sandbox(t);
-  assert.equal((await failure(install({ managed: true }, refused.deps))).code, 'confirmation_required');
-  await assert.rejects(access(refused.configPath));
-
-  const asked = await sandbox(t, { confirm: true });
-  await install({ managed: true, providers: ['opencode-go'] }, asked.deps);
-  assert.equal(asked.confirmations.length, 1);
-  assert.match(asked.confirmations[0], /OFF for OpenCode Go\?$/);
-
-  const declined = await sandbox(t, { confirm: false });
-  assert.equal((await failure(install({ managed: true }, declined.deps))).code, 'declined');
-  await assert.rejects(access(declined.configPath));
-  assert.equal(declined.registrations.length, 0);
-});
-
-test('with an injected managed channel and no explicit source, install detects through it and is verified', async t => {
-  const box = await sandbox(t, { managed: MANAGED_RECORDS, records: {} });
-  box.deps.fetchImpl = downFetch;
-  const result = await install({ yes: true }, box.deps);
-  assert.deepEqual(await readJson(box.configPath), {
-    quotaSource: 'managed', policy: { subscriptions: ['openai', 'claude-agent'] }, enrichment: true,
-  }, 'only detected providers, no baseUrl, no secrets');
-  assert.equal(result.data.quota, 'verified');
-  assert.equal(result.exitCode, 0);
-  assert.equal(result.data.ready, true);
-
-  const exhausted = await sandbox(t, { managed: [quota('codex', { '5h': { ...window, remainingPercent: 0, usedPercent: 100 } })] });
-  assert.equal((await install({ yes: true }, exhausted.deps)).exitCode, 2, 'exhausted managed quota is not ready');
-
-  const none = await sandbox(t, { managed: [] });
-  assert.equal((await failure(install({ yes: true }, none.deps))).code, 'no_subscription');
-
-  // Explicit sources win: credentials or a base URL mean the live host, not the managed channel.
-  const creds = await sandbox(t, { managed: MANAGED_RECORDS, env: { TOKENWISE_CLIENT_TOKEN: SECRET } });
-  await install({ yes: true }, creds.deps);
-  assert.ok(creds.calls.length > 0);
-  assert.equal((await readJson(creds.configPath)).quotaSource, undefined);
-  const url = await sandbox(t, { managed: MANAGED_RECORDS });
-  await install({ yes: true, baseUrl: 'http://127.0.0.1:4000' }, url.deps);
-  assert.equal((await readJson(url.configPath)).baseUrl, 'http://127.0.0.1:4000');
-});
-
-test('an unreachable default host offers managed setup interactively and otherwise explains --managed', async t => {
-  const offer = await sandbox(t, { confirm: true });
-  offer.deps.fetchImpl = downFetch;
-  const result = await install({}, offer.deps);
-  assert.equal(result.data.quota, 'pending');
-  assert.equal(offer.confirmations.length, 1, 'one combined question');
-  assert.match(offer.confirmations[0], /managed usage channel.*verified inside OpenChamber.*OFF for ChatGPT\/Codex, Claude and OpenCode Go\?/);
-  assert.equal((await readJson(offer.configPath)).quotaSource, 'managed');
-
-  const declined = await sandbox(t, { confirm: false });
-  declined.deps.fetchImpl = downFetch;
-  assert.equal((await failure(install({}, declined.deps))).code, 'declined');
-  await assert.rejects(access(declined.configPath));
-
-  const automation = await sandbox(t);
-  automation.deps.fetchImpl = downFetch;
-  const error = await failure(install({ yes: true }, automation.deps));
-  assert.equal(error.code, 'host_unreachable', 'noninteractive --yes without --managed still requires detection');
-  assert.match(error.hints.join('\n'), /--managed --yes/);
-  assert.match(error.hints.join('\n'), /Agent usage tool/);
-  await assert.rejects(access(automation.configPath));
-
-  const explicit = await sandbox(t, { confirm: true });
-  explicit.deps.fetchImpl = downFetch;
-  assert.equal((await failure(install({ baseUrl: 'http://127.0.0.1:4100' }, explicit.deps))).code, 'host_unreachable',
-    'an explicit host is never silently replaced by managed mode');
-  assert.equal(explicit.confirmations.length, 0);
-});
-
-test('managed mode respects existing config choices and never widens a restricted list under --yes', async t => {
-  const conflict = await sandbox(t);
-  await writeConfigFile(conflict, SOLE_CONFIG);
-  assert.equal((await failure(install({ managed: true, yes: true }, conflict.deps))).code, 'config_conflict');
-  assert.deepEqual(await readJson(conflict.configPath), SOLE_CONFIG);
-  assert.equal((await failure(install({ managed: true, baseUrl: 'http://127.0.0.1:3000' }, conflict.deps))).code, 'usage_error');
-
-  const reverse = await sandbox(t);
-  await writeConfigFile(reverse, { quotaSource: 'managed', policy: { subscriptions: ['openai'] } });
-  assert.equal((await failure(install({ baseUrl: 'http://127.0.0.1:3000', yes: true }, reverse.deps))).code, 'config_conflict');
-
-  const mixed = await sandbox(t);
-  await writeConfigFile(mixed, { quotaSource: 'managed', baseUrl: 'http://127.0.0.1:3000' });
-  assert.equal((await failure(install({ yes: true }, mixed.deps))).code, 'config_invalid');
-
-  const restricted = await sandbox(t);
-  await writeConfigFile(restricted, { quotaSource: 'managed', policy: { subscriptions: ['openai'] }, enrichment: false });
-  const before = await readFile(restricted.configPath, 'utf8');
-  const kept = await install({ managed: true, yes: true }, restricted.deps);
-  assert.deepEqual(kept.data.subscriptions, ['openai']);
-  assert.deepEqual(kept.data.deferred, ['claude-agent', 'opencode-go']);
-  assert.equal(await readFile(restricted.configPath, 'utf8'), before);
-  const widened = await install({ managed: true, yes: true, providers: ['claude-agent'] }, restricted.deps);
-  assert.deepEqual(widened.data.subscriptions, ['openai', 'claude-agent']);
-  assert.deepEqual(await readJson(restricted.configPath), { quotaSource: 'managed', policy: { subscriptions: ['openai', 'claude-agent'] }, enrichment: false });
-});
-
-test('doctor guides outside a managed process and verifies through the channel when it is available', async t => {
-  const box = await sandbox(t);
-  await install({ managed: true, yes: true, providers: ['openai'] }, box.deps);
-  const loadOptions = async () => readJson(box.configPath);
-
-  const outside = await doctor({}, { ...box.deps, loadOptions });
-  assert.equal(outside.exitCode, 3);
-  assert.equal(outside.data.ready, false);
-  assert.equal(outside.data.status, 'pending');
-  assert.ok(outside.data.unverified.includes('quota'));
-  const text = outside.lines.join('\n');
-  assert.match(text, /\[ok\] plugin registration/);
-  assert.match(text, /\[pending\] quota source: managed.*not reachable from this shell/);
-  assert.match(text, /Agent usage tool \(usage\.read\)/);
-  assert.match(text, /explain <sessionID>/);
-  assert.doesNotMatch(text, /^Ready:/m);
-  assert.equal(box.calls.length, 0);
-
-  const inside = await doctor({}, { ...box.deps, loadOptions, managed: managedChannel(MANAGED_RECORDS) });
-  assert.equal(inside.exitCode, 0);
-  assert.match(inside.lines.join('\n'), /\[ok\] quota source: managed usage channel/);
-  assert.match(inside.lines.join('\n'), /\[ok\] ChatGPT\/Codex/);
-
-  const unregistered = await doctor({}, { ...box.deps, loadOptions, managed: managedChannel(MANAGED_RECORDS), registration: { pluginStatus: async () => ({ installed: false }) } });
-  assert.equal(unregistered.exitCode, 2, 'a failure outranks pending');
-
-  const exhausted = await doctor({}, { ...box.deps, loadOptions, managed: managedChannel([quota('codex', { '5h': { ...window, remainingPercent: 0, usedPercent: 100 } })]) });
-  assert.equal(exhausted.exitCode, 2);
+test('a disabled channel or absent subscription cannot be bypassed with explicit providers', async t => {
+  const box = await sandbox(t, { records: {} });
+  const requested = { yes: true, providers: ['openai'] };
+  assert.equal((await failure(install(requested, box.deps))).code, 'not_detected');
+  box.deps.fetchImpl = async () => Response.json({ ok: false, error: { message: 'The usage tool is turned off in OpenChamber settings' } });
+  const disabled = await failure(install(requested, box.deps));
+  assert.equal(disabled.code, 'usage_failed');
+  assert.match(disabled.message, /disabled.*Usage limits \(the agent usage tool\)/);
+  await assert.rejects(access(box.configPath));
+  assert.deepEqual(box.registrations, []);
+  await writeConfigFile(box, SOLE_CONFIG);
+  box.state.registered = true;
+  const check = await doctor({}, box.deps);
+  assert.equal(check.exitCode, 2);
+  assert.deepEqual(check.data.verified, ['registration']);
 });
 
 test('uninstall removes only the plugin registration and leaves config and state', async t => {
@@ -758,18 +541,6 @@ function runCli(args, env, input) {
   });
 }
 
-async function mockHost(t, records) {
-  const server = createServer((request, response) => {
-    const body = request.url === '/api/quota/providers' ? { providers: Object.keys(records) }
-      : records[request.url.replace('/api/quota/', '')];
-    response.writeHead(body ? 200 : 404, { 'content-type': 'application/json' });
-    response.end(JSON.stringify(body ?? {}));
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  return `http://127.0.0.1:${server.address().port}`;
-}
-
 // Minimal environment: ambient agent/OpenChamber variables must not leak into these runs.
 function cliEnv(root, extra = {}) {
   return { PATH: process.env.PATH, XDG_CONFIG_HOME: join(root, 'xdg'), XDG_STATE_HOME: join(root, 'state'), HOME: join(root, 'home'), ...extra };
@@ -783,7 +554,7 @@ test('CLI help lists the setup commands and setup-only flags are rejected elsewh
   assert.match(help.stdout, /tokenwise doctor/);
   assert.match(help.stdout, /tokenwise uninstall/);
   const installHelp = await runCli(['help', 'install'], cliEnv(root));
-  assert.match(installHelp.stdout, /--base-url/);
+  assert.match(installHelp.stdout, /--providers/);
   assert.match(installHelp.stdout, /--no-enrichment/);
 
   const misuse = await runCli(['route', '--yes'], cliEnv(root), '');
@@ -796,31 +567,11 @@ test('CLI help lists the setup commands and setup-only flags are rejected elsewh
 
 test('CLI install without a terminal and without --yes refuses before writing anything', async t => {
   const root = await tempDir(t);
-  const baseUrl = await mockHost(t, { codex: quota('codex', { '5h': { ...window, resetAt: Date.now() + 3_600_000, resetAfterSeconds: 3_600 } }, { fetchedAt: Date.now() }) });
-  const result = await runCli(['install', '--base-url', baseUrl], cliEnv(root), 'y\n');
+  const result = await runCli(['install', '--providers', 'openai'], cliEnv(root), 'y\n');
   assert.equal(result.code, 1, result.stderr);
   assert.equal(result.stdout.includes('TokenWise is set up'), false);
   assert.match(result.stderr, /Error: Confirmation required/);
   assert.match(result.stderr, /--yes/);
-  await assert.rejects(access(join(root, 'xdg')));
-});
-
-test('CLI install reports an unreachable host with guidance and JSON errors on request', async t => {
-  const root = await tempDir(t);
-  const server = createServer();
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const freePort = server.address().port;
-  await new Promise(resolve => server.close(resolve));
-  const unreachable = await runCli(['install', '--yes', `--base-url=http://127.0.0.1:${freePort}`], cliEnv(root, { TOKENWISE_CLIENT_TOKEN: SECRET }));
-  assert.equal(unreachable.code, 1);
-  assert.match(unreachable.stderr, /Cannot read quota/);
-  assert.ok(!unreachable.stderr.includes(SECRET));
-  const json = await runCli(['install', '--yes', '--json', `--base-url=http://127.0.0.1:${freePort}`], cliEnv(root));
-  assert.equal(JSON.parse(json.stderr).error.code, 'host_unreachable');
-  assert.equal(json.stdout, '');
-  const external = await runCli(['install', '--yes', '--base-url', 'http://example.com'], cliEnv(root));
-  assert.equal(external.code, 1);
-  assert.match(external.stderr, /loopback/);
   await assert.rejects(access(join(root, 'xdg')));
 });
 
@@ -835,21 +586,28 @@ test('CLI doctor without a config exits 2 and does not create anything', async t
   await assert.rejects(access(join(root, 'home')));
 });
 
-test('CLI full install, rerun, doctor, uninstall against a loopback host with the real registration module', async t => {
+test('CLI full install, rerun, doctor, uninstall with the agent usage tool and real registration', async t => {
   const root = await tempDir(t);
-  const baseUrl = await mockHost(t, { codex: quota('codex', { '5h': { ...window, resetAt: Date.now() + 3_600_000, resetAfterSeconds: 3_600 } }, { fetchedAt: Date.now() }) });
-  const env = cliEnv(root);
-  const first = await runCli(['install', '--yes', '--base-url', baseUrl, '--json'], env);
+  const server = createServer((request, response) => {
+    const now = Date.now();
+    const record = quota('codex', { '5h': { ...window, resetAt: now + 3_600_000 } }, { fetchedAt: now });
+    response.end(JSON.stringify({ schemaVersion: 1, action: 'usage.read', ok: true, data: { providers: [record] } }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const env = cliEnv(root, { ...channel, OPENCHAMBER_AGENT_TOOL_URL: `http://127.0.0.1:${server.address().port}/api/openchamber/agent-tool` });
+  const first = await runCli(['install', '--yes', '--json'], env);
   assert.equal(first.code, 0, first.stderr);
   const data = JSON.parse(first.stdout);
   assert.deepEqual(data.subscriptions, ['openai']);
   assert.equal(data.quota, 'verified');
   const configPath = join(root, 'xdg', 'tokenwise', 'config.json');
-  assert.deepEqual(await readJson(configPath), { policy: { subscriptions: ['openai'] }, baseUrl, enrichment: true });
+  assert.deepEqual(await readJson(configPath), { policy: { subscriptions: ['openai'] }, enrichment: true });
+  assert.ok(!JSON.stringify(first).includes(SECRET));
   const plugin = join(root, 'xdg', 'opencode', 'plugins', 'tokenwise');
   await access(join(plugin, 'package.json'));
 
-  const again = await runCli(['install', '--base-url', baseUrl, '--json'], env);
+  const again = await runCli(['install', '--json'], env);
   assert.equal(again.code, 0, again.stderr);
   assert.equal(JSON.parse(again.stdout).status, 'unchanged');
   const check = await runCli(['doctor'], env);
@@ -867,26 +625,23 @@ test('CLI full install, rerun, doctor, uninstall against a loopback host with th
   assert.match(afterUninstall.stdout, /node .*bin\/tokenwise\.js install/);
 });
 
-test('CLI install --managed --yes writes a pending managed config without contacting any host', async t => {
+test('CLI plain-shell setup needs explicit provider IDs for a new config', async t => {
   const root = await tempDir(t);
-  const env = cliEnv(root, { TOKENWISE_CLIENT_TOKEN: SECRET });
-  const result = await runCli(['install', '--managed', '--yes', '--providers', 'openai,claude-agent', '--json'], env);
+  const env = cliEnv(root);
+  const refused = await runCli(['install', '--yes', '--json'], env);
+  assert.equal(refused.code, 1);
+  assert.equal(JSON.parse(refused.stderr).error.code, 'providers_required');
+  await assert.rejects(access(join(root, 'xdg')));
+  const result = await runCli(['install', '--yes', '--providers', 'openai,claude-agent', '--json'], env);
   assert.equal(result.code, 0, result.stderr);
   const data = JSON.parse(result.stdout);
   assert.equal(data.quota, 'pending');
   assert.equal(data.ready, false);
   assert.deepEqual(data.subscriptions, ['openai', 'claude-agent']);
   const configText = await readFile(join(root, 'xdg', 'tokenwise', 'config.json'), 'utf8');
-  assert.deepEqual(JSON.parse(configText), { quotaSource: 'managed', policy: { subscriptions: ['openai', 'claude-agent'] }, enrichment: true });
-  assert.ok(!configText.includes(SECRET) && !result.stdout.includes(SECRET));
+  assert.deepEqual(JSON.parse(configText), { policy: { subscriptions: ['openai', 'claude-agent'] }, enrichment: true });
 
-  const human = await runCli(['install', '--managed', '--yes'], env);
+  const human = await runCli(['install', '--yes'], env);
   assert.equal(human.code, 0, human.stderr);
-  assert.match(human.stdout, /installed, but quota is NOT verified|already set up/);
-  const conflicting = await runCli(['install', '--managed', '--base-url', 'http://127.0.0.1:3000'], env);
-  assert.equal(conflicting.code, 1);
-  assert.match(conflicting.stderr, /mutually exclusive/);
-  const stray = await runCli(['doctor', '--managed'], env);
-  assert.equal(stray.code, 1);
-  assert.match(stray.stderr, /only supported by install/);
+  assert.match(human.stdout, /pending until the first tokenwise: prompt/);
 });

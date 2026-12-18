@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
   chmod,
@@ -288,30 +287,23 @@ test('registerPlugin installs a self-contained copy, is idempotent, and updates 
   }
 });
 
-test('registerPlugin upgrades a copied plugin registration created under the legacy package name', async () => {
-  const root = await makeTempRoot('tokenwise-registration-legacy-');
+test('registration accepts only the current @cdemi/tokenwise marker', async () => {
+  const root = await makeTempRoot('tokenwise-registration-unscoped-');
   try {
     const configHome = path.join(root, 'xdg-config');
     const fixture = await makeFixturePackage(root);
     const target = registrationPath(configHome);
     await registerPlugin({ configHome, packageDir: fixture });
 
-    const legacyPackage = JSON.parse(await readFile(path.join(target, 'package.json'), 'utf8'));
-    legacyPackage.name = 'tokenwise';
-    const legacyRaw = `${JSON.stringify(legacyPackage, null, 2)}\n`;
-    await writeFile(path.join(target, 'package.json'), legacyRaw);
     const marker = await readMarker(configHome);
     marker.plugin.name = 'tokenwise';
-    marker.files['package.json'] = createHash('sha256').update(legacyRaw).digest('hex');
     await writeFile(path.join(target, MARKER_NAME), `${JSON.stringify(marker, null, 2)}\n`);
 
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: true });
-    const updated = await registerPlugin({ configHome, packageDir: fixture });
-    assert.deepEqual(updated, { path: target, changed: true });
-    const upgraded = await readMarker(configHome);
-    assert.equal(upgraded.plugin.name, '@cdemi/tokenwise');
-    assert.equal(JSON.parse(await readFile(path.join(target, 'package.json'), 'utf8')).name, '@cdemi/tokenwise');
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: true });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false });
+    await assert.rejects(
+      registerPlugin({ configHome, packageDir: fixture }),
+      error => error.code === 'path_conflict',
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -407,7 +399,7 @@ test('pluginStatus is read-only and detects tampered or incomplete managed regis
   }
 });
 
-test('OpenCode 2.5.1 discovers the registered copy in standalone and managed-config sandboxes without model calls', async t => {
+test('OpenCode 2.5.1 discovers the registered copy in an OpenChamber managed-config sandbox without model calls', async t => {
   const version = opencodeVersion();
   if (version !== '2.5.1') {
     t.skip(`OpenCode 2.5.1 is required for sandbox discovery test (found ${version ?? 'none'})`);
@@ -433,33 +425,6 @@ test('OpenCode 2.5.1 discovers the registered copy in standalone and managed-con
     assert.equal(registered.changed, true);
     assert.deepEqual(await pluginStatus({ configHome }), { path: registered.path, installed: true });
 
-    const env = isolatedEnv(root, configHome);
-    const logPath = path.join(home, '.local', 'share', 'opencode', 'log', 'opencode.log');
-    const standalone = spawnSync('opencode', ['api', 'get', '/api/plugin', '--standalone'], {
-      cwd: project,
-      env,
-      encoding: 'utf8',
-      timeout: 30_000,
-    });
-    assert.equal(standalone.status, 0, `opencode --standalone failed: ${standalone.stderr}`);
-    const expectedLoadingLine = `msg="loading plugin" id=${registered.path} entrypoint=${pathToFileURL(path.join(registered.path, 'src', 'plugin.js')).href}`;
-    await waitFor(async () => {
-      try {
-        return (await readFile(logPath, 'utf8')).includes(expectedLoadingLine);
-      } catch {
-        return false;
-      }
-    }, { timeoutMs: 5_000, message: 'OpenCode --standalone to log loading the global plugins/tokenwise directory' });
-
-    server = await startOpencodeServe({ root, configHome, project });
-    const standaloneAgents = await waitFor(async () => {
-      const agents = await server.agents();
-      return agents.some(agent => agent.id === 'tokenwise' || agent.name === 'tokenwise') ? agents : undefined;
-    }, { message: 'tokenwise agent in standalone OpenCode' });
-    assert(standaloneAgents.some(agent => agent.id === 'tokenwise' || agent.name === 'tokenwise'));
-    await server.stop();
-    server = undefined;
-
     const managedConfigPath = path.join(managedDir, 'opencode.managed.json');
     await writeFile(managedConfigPath, `${JSON.stringify({
       plugins: ['-opencode.browser', '-opencode.tool.codemode-agents'],
@@ -482,8 +447,8 @@ test('OpenCode 2.5.1 discovers the registered copy in standalone and managed-con
       "  id: 'env-probe',",
       '  setup() {',
       '    appendFileSync(process.env.TOKENWISE_TEST_PROBE_LOG, JSON.stringify({',
-      '      token: process.env.TOKENWISE_CLIENT_TOKEN ?? null,',
-      '      cookie: process.env.TOKENWISE_COOKIE ?? null,',
+      '      hasToken: process.env.OPENCHAMBER_AGENT_TOOL_TOKEN === "sandbox-dummy-agent-token",',
+      '      endpoint: process.env.OPENCHAMBER_AGENT_TOOL_URL ?? null,',
       '      config: process.env.OPENCODE_CONFIG ?? null,',
       '    }) + "\\n");',
       '    return () => {};',
@@ -498,15 +463,18 @@ test('OpenCode 2.5.1 discovers the registered copy in standalone and managed-con
       project,
       extraEnv: {
         OPENCODE_CONFIG: managedConfigPath,
-        TOKENWISE_CLIENT_TOKEN: 'sandbox-dummy-client-token',
-        TOKENWISE_COOKIE: 'sandbox=dummy-cookie',
+        OPENCHAMBER_AGENT_TOOL_TOKEN: 'sandbox-dummy-agent-token',
+        OPENCHAMBER_AGENT_TOOL_URL: 'http://127.0.0.1:1/api/openchamber/agent-tool',
         TOKENWISE_TEST_PROBE_LOG: envProbeLog,
       },
     });
-    await waitFor(async () => {
+    const tokenwise = await waitFor(async () => {
       const agents = await server.agents();
-      return agents.some(agent => agent.id === 'tokenwise' || agent.name === 'tokenwise');
+      return agents.find(agent => agent.id === 'tokenwise' || agent.name === 'tokenwise');
     }, { message: 'tokenwise agent in managed-config OpenCode' });
+    assert.equal(tokenwise.mode, 'primary');
+    assert.equal(tokenwise.hidden, false);
+    assert.match(tokenwise.description, /TokenWise/);
 
     const probe = await waitFor(async () => {
       try {
@@ -516,8 +484,8 @@ test('OpenCode 2.5.1 discovers the registered copy in standalone and managed-con
         return undefined;
       }
     }, { message: 'managed OpenCode plugin environment probe' });
-    assert.equal(probe.token, 'sandbox-dummy-client-token');
-    assert.equal(probe.cookie, 'sandbox=dummy-cookie');
+    assert.equal(probe.hasToken, true);
+    assert.equal(probe.endpoint, 'http://127.0.0.1:1/api/openchamber/agent-tool');
     assert.equal(probe.config, managedConfigPath);
 
     const unregistered = await unregisterPlugin({ configHome });

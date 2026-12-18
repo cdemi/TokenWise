@@ -119,7 +119,7 @@ async function sandbox(t) {
 
 function cleanEnv(root, extra = {}) {
   const env = { ...process.env };
-  for (const key of ['TOKENWISE_CONFIG', 'TOKENWISE_COOKIE', 'TOKENWISE_AA_KEY', 'TW_STUB_OPTIONS_ERROR',
+  for (const key of ['TOKENWISE_CONFIG', 'OPENCHAMBER_AGENT_TOOL_TOKEN', 'OPENCHAMBER_AGENT_TOOL_URL', 'TOKENWISE_AA_KEY', 'TW_STUB_OPTIONS_ERROR',
     'TW_STUB_ROUTE', 'TW_STUB_ROUTE_JSON', 'TW_STUB_ROUTE_ERROR', 'TW_STUB_OBSERVE_RESULT',
     'TW_STUB_EXPLAIN_RESULT', 'TW_STUB_CATALOG_ERROR']) {
     delete env[key];
@@ -279,7 +279,7 @@ test('route dry run forwards normalized models, task, override, exclude, session
   };
   const result = await runCli(box.bin, ['route', '--config', configPath, '--state-dir', stateDir, '--pretty'], {
     env: cleanEnv(box.root, {
-      TW_STUB_OPTIONS: JSON.stringify({ stateDir: baseState, policy: { subscriptions: [] }, enrichment: false }),
+      TW_STUB_OPTIONS: JSON.stringify({ stateDir: baseState, policy: { subscriptions: [] }, enrichment: true, aaKey: 'fixture' }),
     }),
     input: JSON.stringify(request),
   });
@@ -300,8 +300,8 @@ test('route dry run forwards normalized models, task, override, exclude, session
   assert.equal(options.stateDir, stateDir);
   assert.deepEqual(options.policy, { subscriptions: [] });
   assert.deepEqual(options.snapshot, USAGE_READ);
-  assert.equal(Object.hasOwn(options, 'snapshotFile'), false);
   assert.equal(options.enrichment, false);
+  assert.equal(options.aaKey, undefined);
 
   const catalogInput = await readLog(box, 'catalog');
   assert.deepEqual(catalogInput, [MODEL]);
@@ -392,7 +392,7 @@ test('route bridges full OpenChamber models.search envelopes and preserves guard
   };
   const result = await runCli(box.bin, ['route'], {
     env: cleanEnv(box.root, {
-      TW_STUB_OPTIONS: JSON.stringify({ policy: { subscriptions: ['openai'] }, snapshotFile: join(box.root, 'old.json') }),
+      TW_STUB_OPTIONS: JSON.stringify({ policy: { subscriptions: ['openai'] } }),
     }),
     input: JSON.stringify(request),
   });
@@ -437,7 +437,6 @@ test('route bridges full OpenChamber models.search envelopes and preserves guard
   ];
   const options = await readLog(box, 'options');
   assert.deepEqual(options.snapshot, USAGE_READ);
-  assert.equal(Object.hasOwn(options, 'snapshotFile'), false);
   const routeArgs = await readLog(box, 'route');
   assert.deepEqual(routeArgs.models, expectedModels);
   assert.deepEqual(routeArgs.override, { providerID: 'openai', id: 'gpt-5-mini', variant: 'low' });
@@ -611,8 +610,6 @@ test('demo route uses synthetic time-relative quotas and temporary state with no
   await assert.rejects(stat(options.stateDir), { code: 'ENOENT' });
   assert.deepEqual(options.policy, { subscriptions: ['openai', 'opencode-go'] });
   assert.equal(options.enrichment, false);
-  assert.equal(Object.hasOwn(options, 'baseUrl'), false);
-  assert.equal(Object.hasOwn(options, 'snapshotFile'), false);
   assert.equal(Object.hasOwn(options, 'aaKey'), false);
   assert.equal(Object.hasOwn(options, 'headers'), false);
 

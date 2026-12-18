@@ -9,8 +9,6 @@ const MARKER_KIND = 'tokenwise-opencode-plugin-registration';
 const MARKER_SCHEMA_VERSION = 1;
 const PLUGIN_ID = 'tokenwise';
 const PACKAGE_NAME = '@cdemi/tokenwise';
-const LEGACY_PACKAGE_NAMES = new Set(['tokenwise']);
-const KNOWN_PACKAGE_NAMES = new Set([PACKAGE_NAME, ...LEGACY_PACKAGE_NAMES]);
 const MAX_ERROR_CHARS = 800;
 const MAX_PACKAGE_FILES = 500;
 const MAX_PACKAGE_BYTES = 16 * 1024 * 1024;
@@ -262,7 +260,7 @@ async function readPackageSnapshot(packageDir) {
 function isValidMarker(value) {
   if (!isRecord(value)) return false;
   if (value.schemaVersion !== MARKER_SCHEMA_VERSION || value.kind !== MARKER_KIND) return false;
-  if (!isRecord(value.plugin) || value.plugin.id !== PLUGIN_ID || !KNOWN_PACKAGE_NAMES.has(value.plugin.name)) return false;
+  if (!isRecord(value.plugin) || value.plugin.id !== PLUGIN_ID || value.plugin.name !== PACKAGE_NAME) return false;
   if (typeof value.plugin.version !== 'string' || value.plugin.version.length === 0 || value.plugin.version.length > 100) return false;
   if (!isRecord(value.files)) return false;
   const keys = Object.keys(value.files);

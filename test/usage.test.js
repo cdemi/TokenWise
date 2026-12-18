@@ -7,11 +7,6 @@ const FIVE_HOURS = 5 * 60 * 60;
 const WEEK = 7 * 24 * 60 * 60;
 const clock = () => NOW;
 
-const json = (body, status = 200) => new Response(JSON.stringify(body), {
-  status,
-  headers: { 'content-type': 'application/json' },
-});
-
 const codexRecord = (overrides = {}) => ({
   providerId: 'codex',
   providerName: 'Codex',
@@ -181,11 +176,7 @@ test('snapshot accepts the usage.read envelope and keeps only relevant providers
       notConfigured: ['openrouter'],
     },
   };
-  const fetchImpl = async () => {
-    throw new Error('snapshot mode must not fetch');
-  };
-
-  const result = await readUsage({ snapshot, fetchImpl, now: clock });
+  const result = await readUsage({ snapshot, now: clock });
 
   assert.deepEqual(result, [expectedCodex, expectedClaude, expectedGo]);
   assert.deepEqual(Object.keys(result[0].usage.windows.credits_balance), ['remainingPercent', 'resetAt', 'windowSeconds']);
@@ -330,25 +321,18 @@ test('known account-switching quota fallbacks cannot authorize the active subscr
 });
 
 test('snapshot rejects filenames and malformed snapshot containers without fetching', async () => {
-  let fetched = 0;
-  const fetchImpl = async () => {
-    fetched += 1;
-    return json({ providers: [] });
-  };
-
   await assert.rejects(
-    readUsage({ snapshot: '/tmp/usage.json', fetchImpl, now: clock }),
+    readUsage({ snapshot: '/tmp/usage.json', now: clock }),
     /in-memory JSON, not a filename/,
   );
   await assert.rejects(
-    readUsage({ snapshot: { data: [] }, fetchImpl, now: clock }),
+    readUsage({ snapshot: { data: [] }, now: clock }),
     /usage\.read response or an array/,
   );
   await assert.rejects(
-    readUsage({ snapshot: { providers: 'codex' }, fetchImpl, now: clock }),
+    readUsage({ snapshot: { providers: 'codex' }, now: clock }),
     /usage\.read response or an array/,
   );
-  assert.equal(fetched, 0);
 });
 
 test('snapshot rejects a failed usage.read envelope even when data contains providers', async () => {
@@ -560,236 +544,4 @@ test('conflicting duplicate provider records fail closed while identical duplica
     now: clock,
   });
   assert.deepEqual(identical, [expectedCodex]);
-});
-
-test('live mode lists configured providers, filters relevant IDs, and normalizes responses', async () => {
-  const calls = [];
-  const fetchImpl = async (url, options) => {
-    calls.push({ url, options });
-    const path = new URL(url).pathname;
-    if (path === '/api/quota/providers') {
-      return json({ providers: ['openrouter', 'claude', 'codex', 'opencode-go'] });
-    }
-    if (path === '/api/quota/codex') return json(codexRecord());
-    if (path === '/api/quota/claude') return json(claudeRecord());
-    if (path === '/api/quota/opencode-go') return json(goRecord());
-    throw new Error(`unexpected route ${path}`);
-  };
-  const callerHeaders = { Authorization: 'Bearer explicit-test-token', 'X-Trace': 'abc' };
-
-  const result = await readUsage({
-    baseUrl: 'http://127.0.0.1:3000/',
-    headers: callerHeaders,
-    fetchImpl,
-    now: clock,
-  });
-
-  assert.deepEqual(result, [expectedCodex, expectedClaude, expectedGo]);
-  assert.deepEqual(calls.map((call) => new URL(call.url).pathname), [
-    '/api/quota/providers',
-    '/api/quota/codex',
-    '/api/quota/claude',
-    '/api/quota/opencode-go',
-  ]);
-  assert.equal(calls.some((call) => call.url.includes('openrouter')), false);
-  for (const call of calls) {
-    assert.equal(call.options.method, 'GET');
-    assert.equal(call.options.redirect, 'manual');
-    assert.equal(call.options.headers.Authorization, 'Bearer explicit-test-token');
-    assert.equal(call.options.headers['X-Trace'], 'abc');
-    assert.equal(call.options.headers.accept, 'application/json');
-  }
-  assert.deepEqual(callerHeaders, { Authorization: 'Bearer explicit-test-token', 'X-Trace': 'abc' });
-});
-
-test('live mode forwards Headers objects without adding credentials of its own', async () => {
-  const calls = [];
-  const fetchImpl = async (url, options) => {
-    calls.push({ url, options });
-    return json({ providers: [] });
-  };
-
-  const result = await readUsage({
-    baseUrl: 'http://localhost:3000',
-    headers: new Headers({ Authorization: 'Bearer supplied' }),
-    fetchImpl,
-    now: clock,
-  });
-
-  assert.deepEqual(result, []);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].options.headers.authorization, 'Bearer supplied');
-  assert.equal(calls[0].options.headers.accept, 'application/json');
-  assert.equal(Object.keys(calls[0].options.headers).some((name) => /cookie|secret|password/i.test(name)), false);
-});
-
-test('live mode returns failed records when the host rejects the provider list', async () => {
-  let calls = 0;
-  const fetchImpl = async () => {
-    calls += 1;
-    return json({ error: 'UI session authentication required' }, 401);
-  };
-
-  const result = await readUsage({
-    baseUrl: 'http://127.0.0.1:3000',
-    fetchImpl,
-    now: clock,
-  });
-
-  assert.deepEqual(result, [
-    { providerId: 'codex', ok: false, configured: false, fetchedAt: NOW, usage: null },
-    { providerId: 'claude', ok: false, configured: false, fetchedAt: NOW, usage: null },
-    { providerId: 'opencode-go', ok: false, configured: false, fetchedAt: NOW, usage: null },
-  ]);
-  assert.equal(calls, 1);
-});
-
-test('live mode keeps one provider failure from hiding another provider success', async () => {
-  const fetchImpl = async (url) => {
-    const path = new URL(url).pathname;
-    if (path === '/api/quota/providers') return json({ providers: ['codex', 'claude'] });
-    if (path === '/api/quota/codex') return json({ error: 'Failed to fetch quota' }, 500);
-    if (path === '/api/quota/claude') return json(claudeRecord());
-    throw new Error(`unexpected route ${path}`);
-  };
-
-  const result = await readUsage({
-    baseUrl: 'http://127.0.0.1:3000',
-    fetchImpl,
-    now: clock,
-  });
-
-  assert.deepEqual(result, [
-    { providerId: 'codex', ok: false, configured: true, fetchedAt: NOW, usage: null },
-    expectedClaude,
-  ]);
-});
-
-test('live mode rejects redirects and does not follow them', async () => {
-  const calls = [];
-  const fetchImpl = async (url) => {
-    calls.push(new URL(url).pathname);
-    if (calls.length === 1) {
-      return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:3000/elsewhere' } });
-    }
-    return json(claudeRecord());
-  };
-
-  const result = await readUsage({
-    baseUrl: 'http://127.0.0.1:3000',
-    fetchImpl,
-    now: clock,
-  });
-
-  assert.equal(calls.length, 1);
-  assert.deepEqual(result.map((record) => [record.providerId, record.ok, record.configured, record.usage]), [
-    ['codex', false, false, null],
-    ['claude', false, false, null],
-    ['opencode-go', false, false, null],
-  ]);
-});
-
-test('live mode rejects a redirected provider response as a failed provider record', async () => {
-  const fetchImpl = async (url) => {
-    const path = new URL(url).pathname;
-    if (path === '/api/quota/providers') return json({ providers: ['codex'] });
-    if (path === '/api/quota/codex') {
-      return new Response(null, { status: 307, headers: { location: 'http://example.com/' } });
-    }
-    throw new Error(`unexpected route ${path}`);
-  };
-
-  const result = await readUsage({
-    baseUrl: 'http://127.0.0.1:3000',
-    fetchImpl,
-    now: clock,
-  });
-
-  assert.deepEqual(result, [
-    { providerId: 'codex', ok: false, configured: true, fetchedAt: NOW, usage: null },
-  ]);
-});
-
-test('live mode treats stale or timestamp-less host readings as invalid', async () => {
-  const fetchImpl = async (url) => {
-    const path = new URL(url).pathname;
-    if (path === '/api/quota/providers') return json({ providers: ['codex', 'claude', 'opencode-go'] });
-    if (path === '/api/quota/codex') return json(codexRecord({ fetchedAt: NOW - MAX_USAGE_AGE_MS - 1 }));
-    if (path === '/api/quota/claude') {
-      const record = claudeRecord();
-      delete record.fetchedAt;
-      return json(record);
-    }
-    if (path === '/api/quota/opencode-go') return json(goRecord({ providerId: 'claude' }));
-    throw new Error(`unexpected route ${path}`);
-  };
-
-  const result = await readUsage({
-    baseUrl: 'http://127.0.0.1:3000',
-    fetchImpl,
-    now: clock,
-  });
-
-  assert.deepEqual(result, [
-    { providerId: 'codex', ok: false, configured: true, fetchedAt: NOW - MAX_USAGE_AGE_MS - 1, usage: null },
-    { providerId: 'claude', ok: false, configured: true, fetchedAt: NOW, usage: null },
-    { providerId: 'opencode-go', ok: false, configured: true, fetchedAt: NOW, usage: null },
-  ]);
-});
-
-test('live mode refuses non-loopback targets and URL credentials before calling fetch', async () => {
-  let fetched = 0;
-  const fetchImpl = async () => {
-    fetched += 1;
-    return json({ providers: [] });
-  };
-  const rejected = [
-    'http://example.com:3000',
-    'https://192.168.1.20:3000',
-    'http://0.0.0.0:3000',
-    'http://localhost.evil.example:3000',
-    'http://user:password@127.0.0.1:3000',
-    'http://127.0.0.1:3000/some/path',
-    'http://127.0.0.1:3000/?token=x',
-    'http://127.0.0.1:3000/#fragment',
-    'file:///tmp/usage.json',
-    'not a url',
-    '',
-    undefined,
-  ];
-
-  for (const baseUrl of rejected) {
-    await assert.rejects(
-      readUsage({ baseUrl, fetchImpl, now: clock }),
-      (error) => error instanceof TypeError || error instanceof RangeError,
-    );
-  }
-  assert.equal(fetched, 0);
-});
-
-test('live mode accepts localhost and IPv6 loopback hosts', async () => {
-  for (const baseUrl of ['http://localhost:3000', 'http://[::1]:3000', 'https://127.0.0.1:3443']) {
-    const result = await readUsage({
-      baseUrl,
-      fetchImpl: async () => json({ providers: [] }),
-      now: clock,
-    });
-    assert.deepEqual(result, []);
-  }
-});
-
-test('a live read limited to one provider still re-reads the configured list but only that meter', async () => {
-  const urls = [];
-  const now = Date.now();
-  const fetchImpl = async url => {
-    urls.push(new URL(url).pathname);
-    const body = url.endsWith('/providers') ? { providers: ['codex', 'claude', 'opencode-go'] } : {
-      providerId: 'claude', ok: true, configured: true, fetchedAt: now,
-      usage: { windows: { '5h': { remainingPercent: 50, resetAt: now + 60_000, windowSeconds: 18_000 } } },
-    };
-    return { ok: true, status: 200, text: async () => JSON.stringify(body) };
-  };
-  const records = await readUsage({ baseUrl: 'http://127.0.0.1:3000', fetchImpl, now: () => now, only: ['claude'] });
-  assert.deepEqual(urls, ['/api/quota/providers', '/api/quota/claude']);
-  assert.deepEqual(records.map(record => [record.providerId, record.ok]), [['claude', true]]);
 });

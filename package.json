@@ -1,10 +1,10 @@
 {
   "name": "@cdemi/tokenwise",
-  "version": "0.1.0",
-  "description": "Subscription-aware model router for OpenCode and OpenChamber: picks provider, model, and reasoning effort per task, never falling back to pay-as-you-go.",
+  "version": "0.2.0",
+  "description": "OpenChamber plugin that picks a provider, model and reasoning effort for each task using subscription quota, never falling back to pay-as-you-go.",
   "keywords": [
-    "opencode",
     "openchamber",
+    "openchamber-plugin",
     "opencode-plugin",
     "model-routing",
     "llm",

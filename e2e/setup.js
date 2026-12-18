@@ -5,17 +5,10 @@
  *   node e2e/setup.js [--verbose]
  *
  * The harness copies the package to a temporary "downloaded repository" and
- * runs the real CLI with an isolated HOME, XDG directories, and a scrubbed
- * environment. It starts a local loopback mock of OpenChamber's quota routes
- * and managed agent-tool channel with fresh synthetic data. No real provider,
- * network service, global OpenCode service, credential, or live configuration
- * is touched.
- *
- * Optional proof of real plugin auto-loading uses installed OpenCode 2.5.1 in
- * `--standalone` mode and only inspects `debug agents` (no models are called).
+ * runs the real CLI with isolated HOME/XDG directories and a fake usage tool.
  */
 import assert from 'node:assert/strict';
-import http from 'node:http';
+import { AGENT_TOOL_PATH, FAKE_AGENT_TOOL_TOKEN, startAgentTool } from './openchamber.js';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -36,19 +29,9 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
-const OPENCODE_BIN = process.env.OPENCODE_BIN || 'opencode';
-const REQUIRED_OPENCODE_VERSION = '2.5.1';
 const SUPPORTED_SUBSCRIPTIONS = ['claude-agent', 'openai', 'opencode-go'];
-const QUOTA_PATHS = [
-  '/api/quota/providers',
-  '/api/quota/codex',
-  '/api/quota/claude',
-  '/api/quota/opencode-go',
-];
-const CONFIG_KEYS = new Set(['stateDir', 'policy', 'baseUrl', 'snapshot', 'snapshotFile', 'quotaSource', 'enrichment']);
+const CONFIG_KEYS = new Set(['stateDir', 'policy', 'enrichment']);
 const PLUGIN_DIR_REL = 'opencode/plugins/tokenwise';
-const AGENT_TOOL_PATH = '/api/openchamber/agent-tool';
-const FAKE_AGENT_TOOL_TOKEN = 'fixture-agent-tool-token-not-a-real-secret';
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
@@ -63,7 +46,6 @@ for (const arg of process.argv.slice(2)) {
 const results = [];
 let tempRoot;
 let activeMock;
-let opencodeAvailable = false;
 
 function log(...args) {
   process.stdout.write(`${args.join(' ')}\n`);
@@ -84,11 +66,6 @@ async function test(name, fn) {
     log(`  ${error?.message || String(error)}`);
     if (opts.verbose && error?.stack) log(error.stack);
   }
-}
-
-function skip(name, reason) {
-  results.push({ name, ok: true, skipped: true });
-  log(`SKIP ${name} (${reason})`);
 }
 
 function short(text, max = 1600) {
@@ -182,11 +159,6 @@ function isolatedEnv(layout) {
     TMPDIR: layout.tmp,
     LANG: 'C.UTF-8',
     TZ: 'UTC',
-    OPENCODE_DISABLE_FREE_MODELS: '1',
-    OPENCODE_DISABLE_MODELS_FETCH: '1',
-    OPENCODE_DISABLE_CLAUDE_CODE: '1',
-    OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: '1',
-    OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: '1',
   };
 }
 
@@ -354,9 +326,7 @@ async function runCli(layout, args, options = {}) {
   });
 }
 
-async function startQuotaMock() {
-  const requests = [];
-  let mode = 'ok';
+function usageData() {
   const quotaWindow = (now, remainingPercent, windowSeconds, resetInMs) => ({
     usedPercent: 100 - remainingPercent,
     remainingPercent,
@@ -425,121 +395,9 @@ async function startQuotaMock() {
     }
     return undefined;
   };
-
-  const server = http.createServer(async (req, res) => {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const raw = Buffer.concat(chunks).toString('utf8');
-    let body;
-    try {
-      body = raw ? JSON.parse(raw) : undefined;
-    } catch {
-      body = undefined;
-    }
-    const url = new URL(req.url || '/', 'http://127.0.0.1');
-    const record = {
-      method: req.method,
-      path: url.pathname,
-      headers: { ...req.headers },
-      ...(body === undefined ? {} : { body }),
-      at: Date.now(),
-    };
-    requests.push(record);
-    const send = (status, responseBody) => {
-      res.writeHead(status, {
-        'content-type': 'application/json',
-        'cache-control': 'no-store',
-      });
-      res.end(JSON.stringify(responseBody));
-    };
-
-    if (mode === 'auth') {
-      send(401, { code: 'UNAUTHORIZED', error: 'Authentication required' });
-      return;
-    }
-
-    if (url.pathname === AGENT_TOOL_PATH) {
-      if (req.method !== 'POST') {
-        send(405, { error: 'managed agent tool route requires POST' });
-        return;
-      }
-      if (body?.tool !== 'openchamber_usage' || body?.input?.action !== 'usage.read') {
-        send(400, { error: 'unexpected agent tool request' });
-        return;
-      }
-      const now = Date.now();
-      send(200, {
-        schemaVersion: 1,
-        ok: true,
-        action: 'usage.read',
-        data: { providers: ['codex', 'claude', 'opencode-go'].map((id) => quotaRecord(id, now)) },
-      });
-      return;
-    }
-
-    if (req.method !== 'GET') {
-      send(405, { error: 'mock quota routes only accept GET' });
-      return;
-    }
-    if (url.pathname === '/api/quota/providers') {
-      // Include unsupported quota IDs to prove only supported subscriptions are
-      // confirmed/configured (and unsupported IDs are not enabled).
-      send(200, { providers: ['cursor', 'codex', 'claude', 'opencode-go', 'openrouter'] });
-      return;
-    }
-    if (url.pathname.startsWith('/api/quota/')) {
-      const providerId = decodeURIComponent(url.pathname.slice('/api/quota/'.length));
-      const recordBody = quotaRecord(providerId, Date.now());
-      if (!recordBody) {
-        send(404, { error: `unknown quota provider: ${providerId}` });
-        return;
-      }
-      send(200, recordBody);
-      return;
-    }
-    send(404, { error: 'unknown mock route' });
-  });
-
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-  const port = server.address().port;
-  let closed = false;
-  const handle = {
-    baseUrl: `http://127.0.0.1:${port}`,
-    port,
-    requests,
-    setMode(next) {
-      assert(next === 'ok' || next === 'auth', `invalid mock mode: ${next}`);
-      mode = next;
-    },
-    clearRequests() {
-      requests.length = 0;
-    },
-    async close() {
-      if (closed) return;
-      closed = true;
-      server.closeAllConnections?.();
-      await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    },
-  };
-  return handle;
-}
-
-function assertQuotaRequests(requests, label) {
-  assert(requests.length > 0, `${label}: expected loopback quota requests, got none`);
-  for (const request of requests) {
-    assert.equal(request.method, 'GET', `${label}: quota requests must be GET (got ${request.method} ${request.path})`);
-    assert(request.path.startsWith('/api/quota/'), `${label}: unexpected non-quota request ${request.method} ${request.path}`);
-    assert.equal(request.headers.authorization, undefined, `${label}: no Authorization header should be sent without configured auth`);
-    assert.equal(request.headers.cookie, undefined, `${label}: no Cookie header should be sent without configured auth`);
-    assert.equal(request.headers['x-api-key'], undefined, `${label}: no API key header should be sent`);
-  }
-  const paths = new Set(requests.map((request) => request.path));
-  for (const required of QUOTA_PATHS) {
-    assert(paths.has(required), `${label}: expected ${required}; saw ${[...paths].join(', ')}`);
-  }
+  const now = Date.now();
+  return { providers: ['codex', 'claude', 'opencode-go', 'openrouter'].map(id =>
+    quotaRecord(id, now) ?? { ...quotaRecord('codex', now), providerId: id }) };
 }
 
 function assertAgentToolRequests(requests, token, label) {
@@ -549,8 +407,9 @@ function assertAgentToolRequests(requests, token, label) {
     assert.equal(request.path, AGENT_TOOL_PATH, `${label}: unexpected request path ${request.path}`);
     assert.deepEqual(request.body, { tool: 'openchamber_usage', input: { action: 'usage.read' } },
       `${label}: managed tool request body must be {tool:'openchamber_usage',input:{action:'usage.read'}}`);
-    const headerText = JSON.stringify(request.headers);
-    assert(headerText.includes(token), `${label}: host-injected token must be sent in a request header`);
+    assert.equal(request.headers.authorization, `Bearer ${token}`);
+    assert.equal(request.headers.cookie, undefined);
+    assert.equal(request.headers['x-api-key'], undefined);
     assert(!JSON.stringify(request.body).includes(token), `${label}: token must never be placed in the request body`);
   }
 }
@@ -625,49 +484,6 @@ function assertInstallConfigChanges(before, after) {
   }
 }
 
-async function detectOpencode(layout) {
-  const result = await runProcess(OPENCODE_BIN, ['--version'], {
-    cwd: layout.projectDir,
-    env: layout.env,
-    timeoutMs: 15_000,
-  });
-  if (result.error?.code === 'ENOENT') return { available: false, reason: `${OPENCODE_BIN} not found on PATH` };
-  assert(!result.error, `opencode --version failed: ${result.error?.message || result.error}`);
-  assert.equal(result.code, 0, `opencode --version exited ${result.code}: ${short(result.stderr || result.stdout)}`);
-  const version = result.stdout.trim().split(/\s+/).pop()?.replace(/^v/, '');
-  return { available: true, version };
-}
-
-async function listAgentsStandalone(layout) {
-  const result = await runProcess(OPENCODE_BIN, ['debug', 'agents', '--standalone'], {
-    cwd: layout.projectDir,
-    env: layout.env,
-    timeoutMs: 35_000,
-  });
-  assert(!result.error, `OpenCode standalone agent inspection failed to start: ${result.error?.message || result.error}`);
-  assert(!result.timedOut, `OpenCode standalone agent inspection timed out\nSTDOUT:\n${short(result.stdout)}\nSTDERR:\n${short(result.stderr)}`);
-  assert.equal(result.code, 0, `OpenCode standalone agent inspection exited ${result.code}\nSTDOUT:\n${short(result.stdout)}\nSTDERR:\n${short(result.stderr)}`);
-  let agents;
-  try {
-    agents = JSON.parse(result.stdout);
-  } catch {
-    const start = result.stdout.indexOf('[');
-    const end = result.stdout.lastIndexOf(']');
-    if (start < 0 || end <= start) throw new Error(`unable to parse OpenCode agent list: ${short(result.stdout)}`);
-    agents = JSON.parse(result.stdout.slice(start, end + 1));
-  }
-  assert(Array.isArray(agents), 'OpenCode agent list must be an array');
-  return agents;
-}
-
-function assertAuthGuidance(result, label) {
-  const output = `${result.stdout}\n${result.stderr}`;
-  assert.match(output, /TOKENWISE_CLIENT_TOKEN|TOKENWISE_COOKIE/,
-    `${label}: auth failure must name TOKENWISE_CLIENT_TOKEN or TOKENWISE_COOKIE\n${short(output)}`);
-  assert.match(output, /auth|login|401|unauthor|cookie|token/i,
-    `${label}: auth failure must explain authentication guidance\n${short(output)}`);
-}
-
 function simulatedRouteRequest(sessionID) {
   const now = Date.now();
   return {
@@ -730,26 +546,31 @@ async function main() {
     autoupdate: false,
   });
 
-  const mock = await startQuotaMock();
+  let disabled = false;
+  const mock = await startAgentTool(() => {
+    if (disabled) throw new Error('The usage tool is turned off in OpenChamber settings');
+    return usageData();
+  });
   activeMock = mock;
   const main = await createLayout({ name: 'main', repoDir, seed: true });
+  Object.assign(main.env, mock.env);
   const managed = await createLayout({ name: 'managed', repoDir, seed: true });
-  let opencodeSkipReason;
 
   try {
-    // ---- 1. install ------------------------------------------------------
-    await test('install --base-url --yes discovers supported subscriptions, writes private XDG config, and registers user-level plugin', async () => {
+    await test('install --yes discovers supported subscriptions, writes private XDG config, and registers user-level plugin', async () => {
       const xdgBefore = await snapshotTree(main.xdgConfig);
       const repoBefore = await snapshotTree(repoDir);
       const homeConfigBefore = await snapshotTree(path.join(main.home, '.config'));
       const requestStart = mock.requests.length;
 
-      const result = assertCli(await runCli(main, ['install', '--base-url', mock.baseUrl, '--yes']), 0, 'install');
+      const result = assertCli(await runCli(main, ['install', '--yes']), 0, 'install');
       const output = `${result.stdout}\n${result.stderr}`;
       assert.match(output, /TokenWise is set up/i, `real setup output missing success line:\n${short(output)}`);
+      assert.match(output, /OpenChamber Settings → General → Usage limits \(the agent usage tool\)/);
+      assert(!output.includes(FAKE_AGENT_TOOL_TOKEN));
+      await assertNoSecretInTree(main.xdgConfig, FAKE_AGENT_TOOL_TOKEN, 'install');
       assert.match(output, /overage|extra usage|credits/i, `setup output must mention the overage-off responsibility:\n${short(output)}`);
       assert.ok(result.stdout.includes(main.tokenwiseConfigPath), `setup output must identify the created config path:\n${short(result.stdout)}`);
-      assert.ok(result.stdout.includes(mock.baseUrl), `setup output must identify the loopback quota source:\n${short(result.stdout)}`);
       assert.match(result.stdout, /OpenCode plugin:/i, `setup output must identify plugin registration:\n${short(result.stdout)}`);
       for (const id of SUPPORTED_SUBSCRIPTIONS) {
         assert.ok(result.stdout.includes(id), `setup output must list confirmed subscription ${id}:\n${short(result.stdout)}`);
@@ -759,15 +580,12 @@ async function main() {
       await assertPrivateFile(main.tokenwiseConfigPath, 'TokenWise config');
       const config = await readJson(main.tokenwiseConfigPath);
       assert.equal(typeof config, 'object');
+      assert.equal(config.enrichment, true);
       const unsupportedKeys = Object.keys(config).filter((key) => !CONFIG_KEYS.has(key));
       assert.deepEqual(unsupportedKeys, [], `config contains unsupported keys: ${unsupportedKeys.join(', ')}`);
       assert(!Object.keys(config).some((key) => /token|cookie|secret|auth|credential|api.?key|password/i.test(key)),
         `config must not contain credential keys: ${Object.keys(config).join(', ')}`);
-      assert(!JSON.stringify(config).toLowerCase().includes('tokenwise_cookie')
-        && !JSON.stringify(config).toLowerCase().includes('tokenwise_client_token'),
-      'config must not store auth env values');
       sortedSubscriptions(config);
-      assert.equal(config.baseUrl, mock.baseUrl, 'config.baseUrl must equal the installed loopback base URL');
 
       await assertTokenwisePluginRegistered(main);
       assert.ok(result.stdout.includes(main.pluginTarget),
@@ -781,11 +599,10 @@ async function main() {
       assert(!existsSync(path.join(main.home, '.config', 'tokenwise')), 'TokenWise config must not be written under $HOME/.config when XDG_CONFIG_HOME is set');
       assert(!existsSync(path.join(main.home, '.config', 'opencode')), 'OpenCode config must not be written under $HOME/.config when XDG_CONFIG_HOME is set');
 
-      assertQuotaRequests(mock.requests.slice(requestStart), 'install');
+      assertAgentToolRequests(mock.requests.slice(requestStart), FAKE_AGENT_TOOL_TOKEN, 'install');
       debug('install output:', result.stdout.trim().split('\n').join(' | '));
     });
 
-    // ---- 2. idempotent rerun --------------------------------------------
     await test('rerunning install is safe and idempotent (no duplicate registration or config rewrite)', async () => {
       const configBytesBefore = await readFile(main.tokenwiseConfigPath);
       const configStatBefore = await stat(main.tokenwiseConfigPath);
@@ -795,7 +612,7 @@ async function main() {
       const repoBefore = await snapshotTree(repoDir);
       const requestStart = mock.requests.length;
 
-      const result = assertCli(await runCli(main, ['install', '--base-url', mock.baseUrl, '--yes']), 0, 'install rerun');
+      const result = assertCli(await runCli(main, ['install', '--yes']), 0, 'install rerun');
       assert.match(`${result.stdout}\n${result.stderr}`, /already set up|nothing changed|unchanged/i,
         `rerun should report no changes:\n${short(result.stdout)}\n${short(result.stderr)}`);
       assert.deepEqual(await readFile(main.tokenwiseConfigPath), configBytesBefore, 'rerun must not rewrite TokenWise config');
@@ -808,23 +625,21 @@ async function main() {
       assert.deepEqual(await snapshotTree(main.xdgConfig), xdgBefore, 'rerun must not change any config files');
       assert.deepEqual(await snapshotTree(repoDir), repoBefore, 'rerun must not change repository config');
       await assertTokenwisePluginRegistered(main);
-      assertQuotaRequests(mock.requests.slice(requestStart), 'install rerun');
+      assertAgentToolRequests(mock.requests.slice(requestStart), FAKE_AGENT_TOOL_TOKEN, 'install rerun');
     });
 
-    // ---- 3. explicitly opt out of public enrichment for offline routing --
     await test('install --no-enrichment keeps subscriptions/plugin intact and disables network enrichment for route dry-run', async () => {
       const opencodeBefore = await readFile(main.opencodeConfigPath);
       const pluginSnapshotBefore = await snapshotTree(main.pluginTarget);
       const xdgBefore = await snapshotTree(main.xdgConfig);
       const result = assertCli(
-        await runCli(main, ['install', '--base-url', mock.baseUrl, '--yes', '--no-enrichment']),
+        await runCli(main, ['install', '--yes', '--no-enrichment']),
         0,
         'install --no-enrichment',
       );
       const config = await readJson(main.tokenwiseConfigPath);
       assert.equal(config.enrichment, false, '--no-enrichment must set enrichment false in the installed config');
       sortedSubscriptions(config);
-      assert.equal(config.baseUrl, mock.baseUrl, '--no-enrichment must preserve baseUrl');
       assert.deepEqual(await readFile(main.opencodeConfigPath), opencodeBefore,
         '--no-enrichment rerun must not rewrite user OpenCode config');
       assert.deepEqual(await snapshotTree(main.pluginTarget), pluginSnapshotBefore,
@@ -836,8 +651,7 @@ async function main() {
       assert.match(`${result.stdout}\n${result.stderr}`, /TokenWise is (?:already )?set up/i);
     });
 
-    // ---- 4. doctor success ----------------------------------------------
-    await test('doctor checks registration and every confirmed subscription against fresh loopback quota and is read-only', async () => {
+    await test('doctor checks registration and every confirmed subscription against fresh OpenChamber quota and is read-only', async () => {
       const xdgBefore = await snapshotTree(main.xdgConfig);
       const stateBefore = await snapshotTree(main.xdgState);
       const repoBefore = await snapshotTree(repoDir);
@@ -852,38 +666,35 @@ async function main() {
       assert.match(output, /\[ok\][^\n]*claude-agent[^\n]*fresh quota/i, `doctor output missing Claude quota check:\n${short(output)}`);
       assert.match(output, /\[ok\][^\n]*opencode-go[^\n]*fresh quota/i, `doctor output missing OpenCode Go quota check:\n${short(output)}`);
       assert.match(output, /Ready:/i, `doctor should report ready:\n${short(output)}`);
+      assert(!output.includes(FAKE_AGENT_TOOL_TOKEN));
 
-      assertQuotaRequests(mock.requests.slice(requestStart), 'doctor');
+      assertAgentToolRequests(mock.requests.slice(requestStart), FAKE_AGENT_TOOL_TOKEN, 'doctor');
       assert.deepEqual(await snapshotTree(main.xdgConfig), xdgBefore, 'doctor must be read-only for config');
       assert.deepEqual(await snapshotTree(main.xdgState), stateBefore, 'doctor must be read-only for state');
       assert.deepEqual(await snapshotTree(repoDir), repoBefore, 'doctor must not change repository config');
     });
 
-    // ---- 5. doctor auth guidance ----------------------------------------
-    await test('doctor reports authentication guidance and non-ready status on a 401 quota host', async () => {
-      const xdgBefore = await snapshotTree(main.xdgConfig);
-      const requestStart = mock.requests.length;
-      mock.setMode('auth');
+    await test('a disabled tool blocks detection and verification instead of allowing pending setup', async () => {
+      const layout = await createLayout({ name: 'disabled', repoDir });
+      const before = await snapshotTree(layout.xdgConfig);
+      disabled = true;
       try {
-        const result = await runCli(main, ['doctor']);
-        assert(!result.timedOut, 'doctor with 401 must not hang');
-        assert.notEqual(result.code, 0, `doctor must fail when quota host returns 401\nSTDOUT:\n${short(result.stdout)}\nSTDERR:\n${short(result.stderr)}`);
-        assertAuthGuidance(result, 'doctor 401');
-        const output = `${result.stdout}\n${result.stderr}`;
-        assert.match(output, /\[fail\][^\n]*quota source/i, `doctor should mark quota source failed:\n${short(output)}`);
-        assert(!/Ready: the plugin is registered/i.test(output), 'doctor must not report ready after 401');
-        const requests = mock.requests.slice(requestStart);
-        assert(requests.some((request) => request.path === '/api/quota/providers'), 'doctor 401 must have hit the quota host');
-        assert(requests.every((request) => request.path.startsWith('/api/quota/') && request.method === 'GET'),
-          'auth failure test must only issue loopback quota GET requests');
-        assert.deepEqual(await snapshotTree(main.xdgConfig), xdgBefore, 'doctor auth failure must not change config');
+        const install = assertCli(await runCli(layout, ['install', '--providers', 'openai', '--yes'], {
+          env: { ...layout.env, ...mock.env },
+        }), 1, 'disabled install');
+        const doctor = assertCli(await runCli(main, ['doctor']), 2, 'disabled doctor');
+        for (const result of [install, doctor]) {
+          const output = `${result.stdout}${result.stderr}`;
+          assert.match(output, /disabled.*Usage limits \(the agent usage tool\)/);
+          assert(!output.includes(FAKE_AGENT_TOOL_TOKEN));
+        }
+        assert.deepEqual(await snapshotTree(layout.xdgConfig), before);
       } finally {
-        mock.setMode('ok');
+        disabled = false;
       }
     });
 
-    // ---- 6. route dry-run with installed config + simulated catalog ------
-    await test('route dry-run uses the installed config, live loopback quota, and a simulated catalog (exit 0 route)', async () => {
+    await test('route dry-run uses the installed config, live OpenChamber quota, and a simulated catalog (exit 0 route)', async () => {
       const request = simulatedRouteRequest('ses_tokenwise_setup_e2e_route');
       const xdgBefore = await snapshotTree(main.xdgConfig);
       const requestStart = mock.requests.length;
@@ -893,34 +704,12 @@ async function main() {
         'route dry-run',
       );
       assertRoutedOutput(result, ['openai', 'claude-agent', 'opencode-go'], 'route dry-run');
-      assertQuotaRequests(mock.requests.slice(requestStart), 'route dry-run');
+      assert(!`${result.stdout}${result.stderr}`.includes(FAKE_AGENT_TOOL_TOKEN));
+      await assertNoSecretInTree(main.xdgState, FAKE_AGENT_TOOL_TOKEN, 'route dry-run');
+      assertAgentToolRequests(mock.requests.slice(requestStart), FAKE_AGENT_TOOL_TOKEN, 'route dry-run');
       assert.deepEqual(await snapshotTree(main.xdgConfig), xdgBefore, 'route dry-run must not change config');
     });
 
-    // ---- 7. real OpenCode standalone auto-load proof ---------------------
-    await test('installed OpenCode 2.5.1 auto-loads the registered user-level plugin in --standalone mode (agent list only)', async () => {
-      const detected = await detectOpencode(main);
-      if (!detected.available) {
-        opencodeSkipReason = detected.reason;
-        skip('OpenCode standalone plugin auto-load proof', detected.reason);
-        return;
-      }
-      assert.equal(detected.version, REQUIRED_OPENCODE_VERSION,
-        `OpenCode ${REQUIRED_OPENCODE_VERSION} is required for the standalone auto-load proof (found ${detected.version})`);
-      opencodeAvailable = true;
-      const requestStart = mock.requests.length;
-      const agents = await listAgentsStandalone(main);
-      const tokenwise = agents.find((agent) => agent?.id === 'tokenwise');
-      assert(tokenwise, `OpenCode did not auto-load the TokenWise agent; agent ids: ${agents.map((agent) => agent?.id).join(', ')}`);
-      assert.equal(tokenwise.mode, 'primary', 'TokenWise agent must be a primary agent');
-      assert.equal(tokenwise.hidden, false, 'TokenWise agent must be visible');
-      assert.match(String(tokenwise.description || ''), /TokenWise/i, 'TokenWise agent description must identify TokenWise');
-      assert(agents.some((agent) => agent?.id === 'build'), 'usual OpenCode agents must still be present');
-      assert.equal(mock.requests.length, requestStart,
-        'OpenCode --standalone agent inspection must not call quota or model routes');
-    });
-
-    // ---- 8. uninstall ----------------------------------------------------
     await test('uninstall removes only the managed TokenWise registration, preserving other plugin, config, and state', async () => {
       const configBytesBeforeUninstall = await readFile(main.tokenwiseConfigPath);
       const stateBefore = await snapshotTree(main.xdgState);
@@ -960,24 +749,11 @@ async function main() {
       assert.equal(mock.requests.length, requestStart, 'uninstall must not call quota or model routes');
     });
 
-    // ---- 9. OpenCode after uninstall -------------------------------------
-    await test('installed OpenCode no longer loads TokenWise after uninstall', async () => {
-      if (!opencodeAvailable) {
-        skip('OpenCode post-uninstall proof', opencodeSkipReason || 'OpenCode unavailable');
-        return;
-      }
-      const agents = await listAgentsStandalone(main);
-      assert(!agents.some((agent) => agent?.id === 'tokenwise'),
-        'TokenWise agent must not be auto-loaded after uninstall');
-      assert(agents.some((agent) => agent?.id === 'build'), 'OpenCode must remain usable after uninstall');
-    });
-
-    // ---- 10. no confirmation without --yes ------------------------------
     await test('install without --yes rejects non-interactive/piped consent and writes nothing', async () => {
       const layout = await createLayout({ name: 'no-yes', repoDir, seed: true });
       const xdgBefore = await snapshotTree(layout.xdgConfig);
       const repoBefore = await snapshotTree(repoDir);
-      const result = await runCli(layout, ['install', '--base-url', mock.baseUrl], { stdin: 'y\n' });
+      const result = await runCli(layout, ['install', '--providers', 'openai'], { stdin: 'y\n' });
       assert(!result.timedOut, 'install without --yes must not wait for input on a pipe');
       assert.notEqual(result.code, 0, `install without --yes must fail\nSTDOUT:\n${short(result.stdout)}\nSTDERR:\n${short(result.stderr)}`);
       const output = `${result.stdout}\n${result.stderr}`;
@@ -988,34 +764,7 @@ async function main() {
       assert.deepEqual(await snapshotTree(repoDir), repoBefore, 'install without confirmation must not change repository config');
     });
 
-    // ---- 11. invalid auth guidance on install ----------------------------
-    await test('install against a 401 host gives auth guidance and writes no partial config or registration', async () => {
-      const layout = await createLayout({ name: 'auth', repoDir, seed: true });
-      const xdgBefore = await snapshotTree(layout.xdgConfig);
-      const repoBefore = await snapshotTree(repoDir);
-      const requestStart = mock.requests.length;
-      mock.setMode('auth');
-      try {
-        const result = await runCli(layout, ['install', '--base-url', mock.baseUrl, '--yes', '--no-enrichment']);
-        assert(!result.timedOut, 'install with 401 must not hang');
-        assert.notEqual(result.code, 0, `install must fail when quota host returns 401\nSTDOUT:\n${short(result.stdout)}\nSTDERR:\n${short(result.stderr)}`);
-        assertAuthGuidance(result, 'install 401');
-        assert(!existsSync(layout.tokenwiseConfigPath), 'failed install must not create TokenWise config');
-        assert.deepEqual(await snapshotTree(layout.xdgConfig), xdgBefore, 'failed install must not change any config');
-        assert.deepEqual(await snapshotTree(repoDir), repoBefore, 'failed install must not change repository config');
-        const requests = mock.requests.slice(requestStart);
-        assert(requests.length > 0, 'failed install should have attempted the quota host');
-        assert(requests.every((request) => request.path.startsWith('/api/quota/') && request.method === 'GET'),
-          'failed install must only issue loopback quota GET requests');
-        assert(requests.every((request) => request.headers.authorization === undefined && request.headers.cookie === undefined),
-          'failed install must not send credentials');
-      } finally {
-        mock.setMode('ok');
-      }
-    });
-
-    // ---- 12. managed OpenChamber install in a plain shell ----------------
-    await test('install --managed --yes in a plain shell writes quotaSource managed config for confirmed subscriptions, registers plugin, and persists no secrets', async () => {
+    await test('install --providers in a plain shell writes a pending config for confirmed subscriptions, registers plugin, and persists no secrets', async () => {
       assert.equal(managed.env.OPENCHAMBER_AGENT_TOOL_URL, undefined, 'plain shell must not have the host tool URL');
       assert.equal(managed.env.OPENCHAMBER_AGENT_TOOL_TOKEN, undefined, 'plain shell must not have the host tool token');
       const xdgBefore = await snapshotTree(managed.xdgConfig);
@@ -1023,14 +772,12 @@ async function main() {
       const homeConfigBefore = await snapshotTree(path.join(managed.home, '.config'));
       const requestStart = mock.requests.length;
 
-      const result = assertCli(await runCli(managed, ['install', '--managed', '--yes']), 0, 'install --managed');
+      const result = assertCli(await runCli(managed, ['install', '--providers', SUPPORTED_SUBSCRIPTIONS.join(','), '--yes']), 0, 'install --providers');
       const output = `${result.stdout}\n${result.stderr}`;
-      assert.match(output, /quota is NOT verified yet|installed, but quota/i,
+      assert.match(output, /pending until the first tokenwise: prompt/i,
         `managed plain-shell install must report pending/unverified quota:\n${short(output)}`);
-      assert.match(output, /managed usage channel|quotaSource "managed"/i,
-        `managed install output must identify quotaSource managed:\n${short(output)}`);
-      assert.match(output, /Agent usage tool \(usage\.read\)/i,
-        `managed install output must state the Agent usage tool prerequisite:\n${short(output)}`);
+      assert.match(output, /OpenChamber Settings → General → Usage limits \(the agent usage tool\)/i,
+        `managed install output must state the agent usage tool prerequisite:\n${short(output)}`);
       assert.match(output, /OpenCode plugin:/i, `managed install output must identify plugin registration:\n${short(output)}`);
       assert.ok(result.stdout.includes(managed.tokenwiseConfigPath), 'managed install output must identify config path');
       assert.ok(!output.includes(FAKE_AGENT_TOOL_TOKEN), 'managed install must not print a host token');
@@ -1039,7 +786,6 @@ async function main() {
       assert(existsSync(managed.tokenwiseConfigPath), `managed install must create ${managed.tokenwiseConfigPath}`);
       await assertPrivateFile(managed.tokenwiseConfigPath, 'managed TokenWise config');
       const config = await readJson(managed.tokenwiseConfigPath);
-      assert.equal(config.quotaSource, 'managed', 'managed install must write quotaSource:"managed"');
       assert.equal(Object.hasOwn(config, 'baseUrl'), false, 'managed config must not contain baseUrl');
       sortedSubscriptions(config);
       const unsupportedKeys = Object.keys(config).filter((key) => !CONFIG_KEYS.has(key));
@@ -1061,21 +807,19 @@ async function main() {
       const pending = assertCli(await runCli(managed, ['doctor']), 3, 'managed doctor plain shell');
       const pendingOutput = `${pending.stdout}\n${pending.stderr}`;
       assert.match(pendingOutput, /\[ok\][^\n]*plugin registration/i, `plain managed doctor missing plugin check:\n${short(pendingOutput)}`);
-      assert.match(pendingOutput, /\[pending\][^\n]*quota source[^\n]*managed/i,
+      assert.match(pendingOutput, /\[pending\][^\n]*quota source[^\n]*OpenChamber/i,
         `plain managed doctor must mark managed quota pending:\n${short(pendingOutput)}`);
-      assert.match(pendingOutput, /Agent usage tool \(usage\.read\)/i, 'plain managed doctor must state prerequisite');
+      assert.match(pendingOutput, /OpenChamber Settings → General → Usage limits \(the agent usage tool\)/i, 'plain managed doctor must state prerequisite');
       assert(!/^Ready:/m.test(pendingOutput), 'plain managed doctor must not claim ready');
       assert.equal(mock.requests.length, requestStart, 'plain-shell managed doctor must not contact host/channel');
     });
 
-    // ---- 13. managed opt out of enrichment before offline routing -------
     await test('managed install rerun with --no-enrichment preserves managed config and registration for offline routing', async () => {
       const pluginBefore = await snapshotTree(managed.pluginTarget);
       const opencodeBefore = await readFile(managed.opencodeConfigPath);
       const xdgBefore = await snapshotTree(managed.xdgConfig);
-      assertCli(await runCli(managed, ['install', '--managed', '--yes', '--no-enrichment']), 0, 'managed --no-enrichment');
+      assertCli(await runCli(managed, ['install', '--yes', '--no-enrichment']), 0, 'managed --no-enrichment');
       const config = await readJson(managed.tokenwiseConfigPath);
-      assert.equal(config.quotaSource, 'managed', 'managed rerun must keep quotaSource managed');
       assert.equal(config.enrichment, false, 'managed --no-enrichment must disable enrichment');
       sortedSubscriptions(config);
       assert.equal(Object.hasOwn(config, 'baseUrl'), false, 'managed config must remain free of baseUrl');
@@ -1089,69 +833,16 @@ async function main() {
       await assertTokenwisePluginRegistered(managed);
     });
 
-    // ---- 14. managed doctor with injected host tool fixture -------------
-    await test('doctor verifies managed quota through OPENCHAMBER_AGENT_TOOL_URL/TOKEN fixture and does not persist or print the token', async () => {
-      const managedEnv = {
-        ...managed.env,
-        OPENCHAMBER_AGENT_TOOL_URL: `${mock.baseUrl}${AGENT_TOOL_PATH}`,
-        OPENCHAMBER_AGENT_TOOL_TOKEN: FAKE_AGENT_TOOL_TOKEN,
-      };
-      const xdgBefore = await snapshotTree(managed.xdgConfig);
-      const stateBefore = await snapshotTree(managed.xdgState);
-      const requestStart = mock.requests.length;
-
-      const result = assertCli(await runCli(managed, ['doctor'], { env: managedEnv }), 0, 'managed doctor');
-      const output = `${result.stdout}\n${result.stderr}`;
-      assert.match(output, /\[ok\][^\n]*plugin registration/i, `managed doctor missing plugin registration check:\n${short(output)}`);
-      assert.match(output, /\[ok\][^\n]*config/i, `managed doctor missing config check:\n${short(output)}`);
-      assert.match(output, /\[ok\][^\n]*quota source[^\n]*managed usage channel/i,
-        `managed doctor must verify managed usage channel:\n${short(output)}`);
-      assert.match(output, /\[ok\][^\n]*openai[^\n]*fresh quota/i, `managed doctor missing OpenAI quota check:\n${short(output)}`);
-      assert.match(output, /\[ok\][^\n]*claude-agent[^\n]*fresh quota/i, `managed doctor missing Claude quota check:\n${short(output)}`);
-      assert.match(output, /\[ok\][^\n]*opencode-go[^\n]*fresh quota/i, `managed doctor missing OpenCode Go quota check:\n${short(output)}`);
-      assert.match(output, /Ready:/i, `managed doctor should report ready:\n${short(output)}`);
-      assert(!output.includes(FAKE_AGENT_TOOL_TOKEN), 'managed doctor output must never print the injected token');
-
-      const requests = mock.requests.slice(requestStart);
-      assertAgentToolRequests(requests, FAKE_AGENT_TOOL_TOKEN, 'managed doctor');
-      assert(requests.every((request) => request.path === AGENT_TOOL_PATH),
-        'managed doctor must use the managed agent tool, not a loopback quota endpoint');
-      assert.deepEqual(await snapshotTree(managed.xdgConfig), xdgBefore, 'managed doctor must be read-only for config');
-      assert.deepEqual(await snapshotTree(managed.xdgState), stateBefore, 'managed doctor must be read-only for state');
-      await assertNoSecretInTree(managed.xdgConfig, FAKE_AGENT_TOOL_TOKEN, 'managed doctor');
-      await assertNoSecretInTree(managed.xdgState, FAKE_AGENT_TOOL_TOKEN, 'managed doctor');
-    });
-
-    // ---- 15. managed route dry-run with simulated catalog ----------------
-    await test('route dry-run uses managed quota channel with simulated catalog, selects a confirmed model, and does not persist or print the token', async () => {
-      const managedEnv = {
-        ...managed.env,
-        OPENCHAMBER_AGENT_TOOL_URL: `${mock.baseUrl}${AGENT_TOOL_PATH}`,
-        OPENCHAMBER_AGENT_TOOL_TOKEN: FAKE_AGENT_TOOL_TOKEN,
-      };
-      const request = simulatedRouteRequest('ses_tokenwise_setup_e2e_managed_route');
-      const configBefore = await readFile(managed.tokenwiseConfigPath);
-      const requestStart = mock.requests.length;
-
-      const result = assertCli(
-        await runCli(managed, ['route', '--pretty'], { env: managedEnv, stdin: `${JSON.stringify(request)}\n` }),
-        0,
-        'managed route dry-run',
-      );
-      assertRoutedOutput(result, ['openai', 'claude-agent', 'opencode-go'], 'managed route dry-run');
-      const output = `${result.stdout}\n${result.stderr}`;
-      assert(!output.includes(FAKE_AGENT_TOOL_TOKEN), 'managed route output must never print the injected token');
-
-      const requests = mock.requests.slice(requestStart);
-      assertAgentToolRequests(requests, FAKE_AGENT_TOOL_TOKEN, 'managed route dry-run');
-      assert(requests.every((request) => request.path === AGENT_TOOL_PATH),
-        'managed route must use the managed agent tool, not a loopback quota endpoint');
-      assert.deepEqual(await readFile(managed.tokenwiseConfigPath), configBefore,
-        'managed route must not modify the TokenWise config');
-      assert.deepEqual(await readJson(managed.opencodeConfigPath), managed.opencodeSeed,
-        'managed route must not modify user OpenCode config');
-      await assertNoSecretInTree(managed.xdgConfig, FAKE_AGENT_TOOL_TOKEN, 'managed route');
-      await assertNoSecretInTree(managed.xdgState, FAKE_AGENT_TOOL_TOKEN, 'managed route');
+    await test('pending setup blocks without a channel, accepts offline replay and verifies in OpenChamber', async () => {
+      const request = simulatedRouteRequest('ses_pending');
+      const blocked = assertCli(await runCli(managed, ['route'], { stdin: JSON.stringify(request) }), 2, 'missing channel');
+      assert.match(JSON.parse(blocked.stdout).reasons[0], /TokenWise needs OpenChamber/);
+      const replay = assertCli(await runCli(managed, ['route'], {
+        stdin: JSON.stringify({ ...request, usageRead: usageData() }),
+      }), 0, 'offline replay');
+      assertRoutedOutput(replay, SUPPORTED_SUBSCRIPTIONS, 'offline replay');
+      const env = { ...managed.env, ...mock.env };
+      assertCli(await runCli(managed, ['doctor'], { env }), 0, 'verification in OpenChamber');
     });
   } finally {
     if (activeMock) await activeMock.close().catch(() => {});
@@ -1159,9 +850,8 @@ async function main() {
   }
 
   const failed = results.filter((result) => !result.ok);
-  const skipped = results.filter((result) => result.skipped);
   log('');
-  log(`Summary: ${results.length - failed.length - skipped.length} passed, ${failed.length} failed, ${skipped.length} skipped`);
+  log(`Summary: ${results.length - failed.length} passed, ${failed.length} failed`);
   if (failed.length > 0 && !opts.verbose) {
     for (const failure of failed) {
       log(`- ${failure.name}: ${failure.error?.message || String(failure.error)}`);

@@ -39,7 +39,7 @@ const key = sessionID => `session/${sessionID}`;
 const modelKey = model => `${model.providerID}/${model.id}`;
 
 function blocked(reason) {
-  return new Error(`TokenWise: ${reason}`);
+  return new Error(reason.startsWith('TokenWise ') ? reason : `TokenWise: ${reason}`);
 }
 
 function modelRef(model) {
@@ -204,7 +204,7 @@ export async function installHooks(ctx, {
         sessionID, checkOnly, ...(usageReuseMs ? { usageReuseMs } : {}),
       });
     } catch {
-      throw blocked('routing data is unavailable. Check the TokenWise configuration and quota source.');
+      throw blocked('routing data is unavailable. Check the TokenWise configuration and OpenChamber Settings → General → Usage limits (the agent usage tool).');
     }
   }
 

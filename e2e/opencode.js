@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * TokenWise black-box end-to-end harness against an installed OpenCode server.
+ * TokenWise on OpenChamber's pinned OpenCode runtime with a fake agent usage tool.
  *
  *   node e2e/opencode.js [--plugin <path>] [--verbose]
  *
@@ -22,7 +22,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { checkOpenChamber } from './openchamber.js';
+import { checkOpenChamber, startAgentTool } from './openchamber.js';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -331,6 +331,9 @@ function writeSse(res, chunks) {
 async function startMock() {
   const requests = [];
   const faults = [];
+  let remaining = {};
+  const tool = await startAgentTool(({ providerId }) => usageData(providerId, remaining));
+  activeCleanups.add(tool.close);
   let responder = null;
   const server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -405,6 +408,8 @@ async function startMock() {
   const handle = {
     port,
     requests,
+    tool,
+    setUsage(values) { remaining = values; },
     modelRequests: () => requests.filter((request) => request.method === 'POST' && request.path.endsWith('/chat/completions')),
     enqueueFault(fault) {
       faults.push(fault);
@@ -415,6 +420,8 @@ async function startMock() {
     async close() {
       if (closed) return;
       closed = true;
+      activeCleanups.delete(tool.close);
+      await tool.close();
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
     },
@@ -556,6 +563,7 @@ async function startOpencodeServer({ name, mock, plugins, tokenwiseConfigPath })
   await writeFile(path.join(projectDir, 'opencode.json'), JSON.stringify(config, null, 2), { mode: 0o600 });
 
   const env = isolatedEnv(homeRoot, {
+    ...mock.tool.env,
     TOKENWISE_E2E_CLAUDE_KEY: FAKE_CLAUDE_KEY,
     TOKENWISE_E2E_GO_KEY: FAKE_GO_KEY,
     ...(tokenwiseConfigPath ? { TOKENWISE_CONFIG: tokenwiseConfigPath } : {}),
@@ -740,7 +748,8 @@ async function readLogEntries(logPath) {
   }
 }
 
-function validUsageSnapshot(now = Date.now(), remaining = {}) {
+function usageData(only, remaining) {
+  const now = Date.now();
   const perProvider = {
     claude: remaining.claude ?? 80,
     'opencode-go': remaining['opencode-go'] ?? 80,
@@ -760,33 +769,25 @@ function validUsageSnapshot(now = Date.now(), remaining = {}) {
       },
     },
   }));
-  return { schemaVersion: 1, ok: true, action: 'usage.read', data: { providers } };
+  // An unreadable third meter keeps full reads uncached, so the next prompt
+  // sees quota changes immediately. Exact dispatch checks can still reuse quota.
+  providers.push({ providerId: 'codex', ok: false, configured: true, fetchedAt: now });
+  return { providers: providers.filter(record => !only || record.providerId === only) };
 }
 
-async function writeSnapshot(snapshotFile, remaining = {}) {
-  await sleep(5);
-  const snapshot = validUsageSnapshot(Date.now(), remaining);
-  await writeFile(snapshotFile, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
-  await chmod(snapshotFile, 0o600);
-}
-
-async function writeTokenWiseFiles(rootDir, { config, snapshot }) {
+async function writeTokenWiseFiles(rootDir, { config }) {
   const configDir = path.join(rootDir, 'tokenwise');
   await mkdir(configDir, { recursive: true, mode: 0o700 });
   const stateDir = path.join(configDir, 'state');
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   await chmod(stateDir, 0o700);
-  const snapshotFile = path.join(configDir, 'snapshot.json');
   const configFile = path.join(configDir, 'config.json');
-  if (snapshot !== undefined) await writeFile(snapshotFile, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
   await writeFile(configFile, JSON.stringify({
     stateDir,
-    ...(snapshot !== undefined ? { snapshotFile } : {}),
     ...config,
   }, null, 2), { mode: 0o600 });
   await chmod(configFile, 0o600);
-  if (snapshot !== undefined) await chmod(snapshotFile, 0o600);
-  return { configFile, snapshotFile, stateDir };
+  return { configFile, stateDir };
 }
 
 function userMessages(context) {
@@ -861,7 +862,6 @@ async function runActual() {
   const fixturePlugin = await makeLoopbackSubscriptionPlugin(pluginLoadPath);
   const tw = await writeTokenWiseFiles(path.join(tempRoot, 'actual'), {
     config: { policy: { subscriptions: ['opencode-go', 'claude-agent'] } },
-    snapshot: validUsageSnapshot(),
   });
   const server = await startOpencodeServer({
     name: 'actual',
@@ -877,7 +877,7 @@ async function runActual() {
 
     await test('the unwrapped plugin blocks configured providers impersonating subscriptions', async () => {
       const state = await writeTokenWiseFiles(path.join(tempRoot, 'untrusted'), {
-        config: { policy: { subscriptions: ['opencode-go', 'claude-agent'] } }, snapshot: validUsageSnapshot(),
+        config: { policy: { subscriptions: ['opencode-go', 'claude-agent'] } },
       });
       const unsafe = await startOpencodeServer({
         name: 'untrusted-catalog', mock, plugins: [pluginLoadPath], tokenwiseConfigPath: state.configFile,
@@ -896,6 +896,7 @@ async function runActual() {
     });
 
     await test('no activation by default: unprefixed prompt stays on selected model without TokenWise state', async () => {
+      const usageReads = mock.tool.requests.length;
       const session = await server.createSession({ title: 'actual-plain', model: initialModel });
       const before = mock.modelRequests().length;
       const response = await server.prompt(session.id, 'plain hello');
@@ -910,6 +911,7 @@ async function runActual() {
       assertEqual(modelSwitchedEntries(context).length, 0, 'plain prompt must not switch models');
       const decisions = await readJsonRecords(path.join(tw.stateDir, 'decisions'));
       assertEqual(decisions.length, 0, 'plain prompt must not write TokenWise decisions');
+      assertEqual(mock.tool.requests.length, usageReads, 'plain prompt must not read quota');
       const observerEntry = await waitForObserverHook(observerLogPath, (entry) => entry.hook === 'prompt' && entry.sessionID === session.id, 'observer prompt log for plain prompt');
       assertEqual(observerEntry.text, 'plain hello', 'observer after TokenWise must see unchanged plain prompt');
     });
@@ -945,7 +947,6 @@ async function runActual() {
     });
 
     await test('OpenChamber lead and managed operator child keep their native role and default effort', async () => {
-      await writeSnapshot(tw.snapshotFile);
       const lead = await server.createSession({
         model: initialModel, metadata: { openchamber: { lead: { at: Date.now() } } },
       });
@@ -994,8 +995,8 @@ async function runActual() {
       await assertSuccessfulObservation(tw.stateDir, pinned, 'pinned prompt');
     });
 
-    await test('follow-up prompt on managed session reroutes across providers as quota snapshot changes and back', async () => {
-      await writeSnapshot(tw.snapshotFile, { claude: 80, 'opencode-go': 80 });
+    await test('follow-up prompt on managed session reroutes across providers as quota changes and back', async () => {
+      mock.setUsage({ claude: 80, 'opencode-go': 80 });
       const session = await server.createSession({ title: 'actual-quota-followup', model: initialModel });
       const expectedOpenCode = { providerID: 'opencode-go', id: 'deepseek-v4.1-flash', variant: 'max' };
       const expectedClaude = { providerID: 'claude-agent', id: 'test', variant: 'high' };
@@ -1021,14 +1022,14 @@ async function runActual() {
       };
 
       await runTurn('tokenwise: architect migration baseline', expectedOpenCode, 'baseline');
-      await writeSnapshot(tw.snapshotFile, { claude: 99, 'opencode-go': 15 });
+      mock.setUsage({ claude: 99, 'opencode-go': 15 });
       await runTurn('tokenwise: architect migration followup', expectedClaude, 'quota moves away from opencode-go');
-      await writeSnapshot(tw.snapshotFile, { claude: 15, 'opencode-go': 99 });
+      mock.setUsage({ claude: 15, 'opencode-go': 99 });
       await runTurn('tokenwise: architect migration return', expectedOpenCode, 'quota returns to opencode-go');
     });
 
     await test('native subagent tool call: lead tool call opts unprefixed child prompt in, routes child to different model/variant and completes', async () => {
-      await writeSnapshot(tw.snapshotFile, { claude: 80, 'opencode-go': 80 });
+      mock.setUsage({ claude: 80, 'opencode-go': 80 });
       const parent = await server.createSession({ title: 'actual-subagent-parent', model: initialModel });
       const expectedParent = { providerID: 'opencode-go', id: 'deepseek-v4.1-flash', variant: 'max' };
       const expectedChild = { providerID: 'claude-agent', id: 'test', variant: 'low' };
@@ -1133,7 +1134,6 @@ async function runActual() {
       const blockedObserver = await makeObserverPlugin(path.join(tempRoot, 'actual-blocked'), blockedObserverLog);
       const blockedTw = await writeTokenWiseFiles(path.join(tempRoot, 'actual-blocked'), {
         config: {},
-        snapshot: validUsageSnapshot(),
       });
       const blockedServer = await startOpencodeServer({
         name: 'blocked',
@@ -1168,7 +1168,7 @@ async function runActual() {
     });
 
     await test('HTTP 429 failover: retry observes failure, switches provider immediately and records success', async () => {
-      await writeSnapshot(tw.snapshotFile, { claude: 80, 'opencode-go': 80 });
+      mock.setUsage({ claude: 80, 'opencode-go': 80 });
       const session = await server.createSession({ title: 'actual-retry', model: initialModel });
       mock.enqueueFault({ status: 429, headers: { 'retry-after': '0' } });
       const beforeRequests = mock.modelRequests().length;

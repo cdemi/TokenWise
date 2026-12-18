@@ -87,10 +87,11 @@ jobs:
           PACKAGE_NAME=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).name")
           LOCAL_VERSION=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")
           PUBLISHED_VERSION=$(npm view "$PACKAGE_NAME" dist-tags.latest 2>/dev/null || true)
-          node --input-type=module - "$LOCAL_VERSION" "$PUBLISHED_VERSION" "$REF_NAME" "$RUN_NUMBER" <<'NODE'
+          LOCAL_PUBLISHED=$(npm view "$PACKAGE_NAME@$LOCAL_VERSION" version 2>/dev/null || true)
+          node --input-type=module - "$LOCAL_VERSION" "$PUBLISHED_VERSION" "$REF_NAME" "$RUN_NUMBER" "$LOCAL_PUBLISHED" <<'NODE'
           import { appendFileSync } from 'node:fs';
 
-          const [localRaw = '', publishedRaw = '', refName = '', runNumberRaw = ''] = process.argv.slice(2);
+          const [localRaw = '', publishedRaw = '', refName = '', runNumberRaw = '', localPublishedRaw = ''] = process.argv.slice(2);
           const clean = (value) => String(value ?? '').trim().replace(/^"|"$/g, '');
 
           function parseSemver(value) {
@@ -122,7 +123,11 @@ jobs:
           const published = parseSemver(publishedRaw);
           const hasLatest = published !== null;
           const base = published && compare(published, local) > 0 ? published : local;
-          const nextPatch = `${base.major}.${base.minor}.${base.patch + 1}`;
+          // A package.json version above npm latest (and not yet published) is the release itself.
+          const useLocal = hasLatest && !local.prerelease && compare(local, published) > 0 && clean(localPublishedRaw) === '';
+          const releaseVersion = useLocal
+            ? `${local.major}.${local.minor}.${local.patch}`
+            : `${base.major}.${base.minor}.${base.patch + 1}`;
           const isRelease = refName === 'master';
 
           let version;
@@ -131,7 +136,7 @@ jobs:
           let sanitizedBranch = '';
 
           if (isRelease) {
-            version = nextPatch;
+            version = releaseVersion;
             distTag = 'latest';
             tag = `v${version}`;
           } else {
@@ -150,7 +155,7 @@ jobs:
               .slice(0, 40)
               .replace(/-+$/g, '');
             if (!sanitizedBranch) sanitizedBranch = 'branch';
-            version = `${nextPatch}-${sanitizedBranch}.${clean(runNumberRaw)}`;
+            version = `${releaseVersion}-${sanitizedBranch}.${clean(runNumberRaw)}`;
             distTag = sanitizedBranch;
             if (distTag === 'latest' || /^[0-9]/.test(distTag)) distTag = `branch-${distTag}`;
             tag = `v${version}`;

@@ -3,10 +3,12 @@ import { mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, utimes, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createRouter, loadOptions } from '../src/router.js';
+import { createRouter as routerWithOptions, loadOptions } from '../src/router.js';
 import { createState, readLocalJson, TokenWiseStateError } from '../src/state.js';
 
 const START = 1_800_000_000_000;
+// Never use a developer's injected channel in offline router tests.
+const createRouter = options => routerWithOptions({ snapshot: [], ...options });
 const catalog = [{ provider: 'openai', id: 'gpt-test', name: 'Test', variants: ['fast'], available: true }];
 const selected = { status: 'route', model: { providerID: 'openai', id: 'gpt-test', variant: 'fast' }, reasons: ['eligible'] };
 
@@ -100,57 +102,37 @@ test('model reset and usage staleness expire cached quota without a fallback on 
   });
   assert.equal((await router.route())[0].ok, true);
   at = START + 1_000;
-  assert.deepEqual(await router.route(), []);
+  assert.equal((await router.route()).status, 'blocked');
   assert.equal(reads, 2);
   assert.equal((await router.route())[0].ok, false);
   assert.equal(reads, 3);
 });
 
-test('snapshot files are reread even inside the live cache period and malformed replacements fail closed', async t => {
+test('older readings are rejected after a newer quota sample was persisted', async t => {
   const stateDir = await temporary(t);
-  const snapshotFile = join(stateDir, 'snapshot.json');
-  const raw = [provider(START, START + 60_000)];
-  let at = START;
-  await writeFile(snapshotFile, JSON.stringify(raw));
-  const router = createRouter({
-    stateDir, snapshotFile, now: () => at,
-    readUsage: ({ snapshot }) => Array.isArray(snapshot) ? snapshot : snapshot.data.providers,
-    decide: ({ providers }) => providers,
-  });
-  assert.deepEqual(await router.route(), raw);
-  at++;
-  const replacement = [provider(at, START + 60_000, 30)];
-  await writeFile(snapshotFile, JSON.stringify({
-    schemaVersion: 1, ok: true, action: 'usage.read', data: { providers: replacement },
-  }));
-  assert.deepEqual(await router.route(), replacement);
-  await writeFile(snapshotFile, JSON.stringify(raw));
-  assert.equal((await router.route())[0].ok, false);
-  await writeFile(snapshotFile, '{');
-  assert.deepEqual(await router.route(), []);
+  const options = { stateDir, policy: { subscriptions: ['openai'] }, now: () => START };
+  const route = fetchedAt => createRouter({
+    ...options, snapshot: [{ ...provider(fetchedAt, START + 60_000), providerId: 'codex' }],
+  }).route({ models: catalog });
+  assert.equal((await route(START)).status, 'route');
+  assert.equal((await route(START - 1)).status, 'blocked');
 });
 
 test('production policy uses persisted burn history and cooldowns and rejects quota past reset', async t => {
   const stateDir = await temporary(t);
-  const snapshotFile = join(stateDir, 'snapshot.json');
   const reset = START + 300_000;
   const models = [{
     ...catalog[0], price: { input: 2, output: 4 }, variants: ['low'],
     benchmark: { source: 'a private source label', coding: 0.75, reasoning: 0.5 },
   }];
   let at = START;
-  const options = { stateDir, snapshotFile, now: () => at, policy: { subscriptions: ['openai'] } };
-  const updateSnapshot = remainingPercent => writeFile(snapshotFile, JSON.stringify({
-    schemaVersion: 1,
-    ok: true,
-    action: 'usage.read',
-    data: { providers: [{ ...provider(at, reset, remainingPercent), providerId: 'codex' }] },
-  }));
-  await updateSnapshot(90);
+  const options = { stateDir, now: () => at, policy: { subscriptions: ['openai'] } };
+  const sample = remaining => [{ ...provider(at, reset, remaining), providerId: 'codex' }];
+  options.snapshot = sample(90);
   assert.equal((await createRouter(options).route({ models })).status, 'route');
 
   at += 60_000;
-  await updateSnapshot(50);
+  options.snapshot = sample(50);
   const router = createRouter(options);
   const route = await router.route({ models, sessionID: 'burn' });
   assert.equal(route.status, 'route');
@@ -389,12 +371,12 @@ test('decision retention evicts old records while keeping the newest explanation
   assert.equal((await router.explain('session-259')).at, START + 260);
 });
 
-test('options use the explicit or XDG config and only attach one environment credential to loopback', async t => {
+test('options use the explicit or XDG config and accept enrichment keys only from the environment', async t => {
   const root = await temporary(t);
   const path = join(root, 'explicit.json');
   const defaultDir = join(root, 'tokenwise');
   await mkdir(defaultDir);
-  for (const key of ['TOKENWISE_CONFIG', 'XDG_CONFIG_HOME', 'TOKENWISE_COOKIE', 'TOKENWISE_CLIENT_TOKEN', 'TOKENWISE_AA_KEY']) {
+  for (const key of ['TOKENWISE_CONFIG', 'XDG_CONFIG_HOME', 'TOKENWISE_AA_KEY']) {
     const previous = process.env[key];
     t.after(() => {
       if (previous === undefined) delete process.env[key];
@@ -402,35 +384,26 @@ test('options use the explicit or XDG config and only attach one environment cre
     });
   }
   process.env.XDG_CONFIG_HOME = root;
-  process.env.TOKENWISE_COOKIE = 'token=test-cookie';
   process.env.TOKENWISE_AA_KEY = 'test-enrichment-key';
-  delete process.env.TOKENWISE_CLIENT_TOKEN;
   delete process.env.TOKENWISE_CONFIG;
   assert.deepEqual(await loadOptions(), {});
   await writeFile(join(defaultDir, 'config.json'), JSON.stringify({ enrichment: false }), { mode: 0o600 });
   assert.deepEqual(await loadOptions(), { enrichment: false });
 
   process.env.TOKENWISE_CONFIG = path;
-  const desired = { baseUrl: 'http://127.0.0.1:8080', enrichment: true, policy: { subscriptions: ['openai'] } };
+  const desired = { enrichment: true, policy: { subscriptions: ['openai'] } };
   await writeFile(path, JSON.stringify(desired), { mode: 0o600 });
-  assert.deepEqual(await loadOptions(), {
-    ...desired, aaKey: 'test-enrichment-key', headers: { Cookie: 'token=test-cookie' },
-  });
-  process.env.TOKENWISE_CLIENT_TOKEN = 'test-bearer';
-  await assert.rejects(loadOptions(), /only one/);
-  delete process.env.TOKENWISE_COOKIE;
-  assert.deepEqual(await loadOptions(), {
-    ...desired, aaKey: 'test-enrichment-key', headers: { Authorization: 'Bearer test-bearer' },
-  });
+  assert.deepEqual(await loadOptions(), { ...desired, aaKey: 'test-enrichment-key' });
 
   for (const [invalid, message] of [
     [{ headers: {} }, /unsupported option/],
     [{ aaKey: 'test-key' }, /unsupported option/],
     [{ enrichment: 'true' }, /enrichment/],
     [{ policy: { subscriptions: ['arbitrary-provider'] } }, /policy/],
-    [{ baseUrl: 'https://127.example.test' }, /baseUrl/],
-    [{ baseUrl: 'http://name:password@localhost' }, /baseUrl/],
-    [{ snapshotFile: './repository-snapshot.json' }, /snapshotFile/],
+    [{ baseUrl: 'https://127.example.test' }, /unsupported option/],
+    [{ baseUrl: 'http://name:password@localhost' }, /unsupported option/],
+    [{ quotaSource: 'managed' }, /unsupported option/],
+    [{ snapshotFile: './repository-snapshot.json' }, /unsupported option/],
   ]) {
     await writeFile(path, JSON.stringify(invalid));
     await assert.rejects(loadOptions(), message);

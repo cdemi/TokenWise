@@ -219,9 +219,13 @@ function setEnv(t, updates) {
   });
 }
 
-async function writeSnapshot(file) {
+function mockUsage(t) {
+  setEnv(t, {
+    OPENCHAMBER_AGENT_TOOL_URL: 'http://127.0.0.1:1234/api/openchamber/agent-tool',
+    OPENCHAMBER_AGENT_TOOL_TOKEN: 'dummy-test-token',
+  });
   const now = Date.now();
-  await writeFile(file, JSON.stringify({
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
     schemaVersion: 1, ok: true, action: 'usage.read',
     data: { providers: [{
       providerId: 'claude', ok: true, configured: true, fetchedAt: now,
@@ -229,14 +233,27 @@ async function writeSnapshot(file) {
         remainingPercent: 80, resetAt: now + 3_600_000, windowSeconds: 18_000,
       } } },
     }] },
-  }), { mode: 0o600 });
+  }));
 }
 
-async function writePluginConfig(file, dir, snapshotFile) {
+test('without OpenChamber only opted-in prompts block and explain how to recover', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tokenwise-plugin-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = join(dir, 'config.json');
+  setEnv(t, { TOKENWISE_CONFIG: config, OPENCHAMBER_AGENT_TOOL_URL: undefined, OPENCHAMBER_AGENT_TOOL_TOKEN: undefined });
+  await writePluginConfig(config, dir);
+  const f = await fixture(t, { plugin: true });
+  await f.prompt('ordinary message');
+  await assert.rejects(f.prompt('tokenwise: hello'), /TokenWise needs OpenChamber.*Usage limits \(the agent usage tool\)/);
+  await writeFile(config, JSON.stringify({ baseUrl: 'http://localhost:3000' }));
+  await assert.rejects(f.prompt('try again'), /routing data is unavailable/);
+  assert.deepEqual(f.selections, []);
+});
+
+async function writePluginConfig(file, dir) {
   await mkdir(join(dir, 'state'), { recursive: true, mode: 0o700 });
   await writeFile(file, JSON.stringify({
     stateDir: join(dir, 'state'),
-    snapshotFile,
     policy: { subscriptions: ['claude-agent'] },
   }), { mode: 0o600 });
 }
@@ -245,14 +262,13 @@ test('plugin retries rejected configuration on a later admission', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'tokenwise-plugin-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const configFile = join(dir, 'config.json');
-  const snapshotFile = join(dir, 'snapshot.json');
   setEnv(t, { TOKENWISE_CONFIG: configFile });
-  await writeSnapshot(snapshotFile);
+  mockUsage(t);
   await writeFile(configFile, '{', { mode: 0o600 });
   const f = await fixture(t, { plugin: true });
   await assert.rejects(f.prompt('tokenwise: hello'), /routing data is unavailable/);
   assert.deepEqual(f.selections, []);
-  await writePluginConfig(configFile, dir, snapshotFile);
+  await writePluginConfig(configFile, dir);
   await f.prompt('tokenwise: hello');
   assert.equal(f.selections.length, 1);
   assert.equal(f.selections[0].model.providerID, 'claude-agent');
@@ -267,14 +283,13 @@ test('plugin reloads default config on the next admission when initially absent'
   await mkdir(configHome, { mode: 0o700 });
   await mkdir(stateHome, { mode: 0o700 });
   setEnv(t, { TOKENWISE_CONFIG: undefined, XDG_CONFIG_HOME: configHome, XDG_STATE_HOME: stateHome });
+  mockUsage(t);
   const f = await fixture(t, { plugin: true });
   await assert.rejects(f.prompt('tokenwise: hello'), /Confirm subscription provider IDs/);
   assert.deepEqual(f.selections, []);
   const configDir = join(configHome, 'tokenwise');
   await mkdir(configDir, { mode: 0o700 });
-  const snapshotFile = join(configDir, 'snapshot.json');
-  await writeSnapshot(snapshotFile);
-  await writePluginConfig(join(configDir, 'config.json'), dir, snapshotFile);
+  await writePluginConfig(join(configDir, 'config.json'), dir);
   await f.prompt('tokenwise: hello');
   assert.equal(f.selections.length, 1);
   assert.equal(f.selections[0].model.providerID, 'claude-agent');
@@ -284,14 +299,13 @@ test('revoking subscriptions after admission blocks the next dispatch', async t 
   const dir = await mkdtemp(join(tmpdir(), 'tokenwise-plugin-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const configFile = join(dir, 'config.json');
-  const snapshotFile = join(dir, 'snapshot.json');
   setEnv(t, { TOKENWISE_CONFIG: configFile });
-  await writeSnapshot(snapshotFile);
-  await writePluginConfig(configFile, dir, snapshotFile);
+  mockUsage(t);
+  await writePluginConfig(configFile, dir);
   const f = await fixture(t, { plugin: true });
   await f.prompt('tokenwise: inspect');
   const selected = f.sessions.get('s').model;
-  await writeFile(configFile, JSON.stringify({ stateDir: dir, snapshotFile, policy: { subscriptions: [] } }));
+  await writeFile(configFile, JSON.stringify({ stateDir: dir, policy: { subscriptions: [] } }));
   await assert.rejects(f.hooks.session.get('model.request')(f.modelEvent(selected)), /Confirm subscription provider IDs/);
 });
 

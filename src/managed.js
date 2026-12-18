@@ -7,9 +7,9 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 const REQUEST_TIMEOUT_MS = 45_000;
 const MAX_RESPONSE_CHARS = 8 * 1024 * 1024;
 
-const MISSING_ENV_MESSAGE = 'Managed quota source is unavailable: OpenChamber managed tool connection is missing.';
+export const MISSING_ENV_MESSAGE = 'TokenWise needs OpenChamber with the agent usage tool enabled. OpenChamber Settings → General → Usage limits (the agent usage tool). The managed connection is missing.';
 const INVALID_URL_MESSAGE = 'Managed quota source is unavailable: OpenChamber managed tool URL is not a loopback agent-tool endpoint.';
-const DISABLED_MESSAGE = 'Managed quota source is disabled: enable the Agent usage tool (usage.read) in OpenChamber settings.';
+export const DISABLED_MESSAGE = 'Quota access is disabled. Enable the agent usage tool in OpenChamber Settings → General → Usage limits (the agent usage tool).';
 const REQUEST_FAILED_MESSAGE = 'Managed quota source is unavailable: OpenChamber managed tool request failed.';
 const BAD_RESPONSE_MESSAGE = 'Managed quota source is unavailable: OpenChamber returned an invalid usage response.';
 const INVALID_REQUEST_MESSAGE = 'Managed quota source request is invalid.';

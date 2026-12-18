@@ -203,7 +203,7 @@ test('managed usage fails closed for missing environment and invalid hosts witho
   for (const url of [
     'http://example.test:4317/api/openchamber/agent-tool',
     'http://127.0.0.1.evil.test/api/openchamber/agent-tool',
-    'http://127.0.0.1:4317/api/quota/providers',
+    'http://127.0.0.1:4317/wrong-path',
     'http://127.0.0.1:4317/api/openchamber/agent-tool/',
     'http://127.0.0.1:4317/api/openchamber/agent-tool?x=1',
     'http://127.0.0.1:4317/api/openchamber/agent-tool#fragment',
@@ -234,7 +234,7 @@ test('managed usage fails closed for disabled tools, bad responses, redirects, f
   });
   await rejectsStatic(
     readManagedUsage({ env: env(), fetchImpl: fetchFor(() => response(disabled, { prefix: ' ' })), now: () => NOW }),
-    /disabled.*Agent usage tool/i,
+    /disabled.*Usage limits \(the agent usage tool\)/i,
   );
 
   await rejectsStatic(
@@ -290,11 +290,11 @@ test('managed usage fails closed for disabled tools, bad responses, redirects, f
   assert.ok(calls >= 1);
 });
 
-test('loadOptions accepts explicit quotaSource managed and rejects invalid or conflicting sources', async t => {
+test('loadOptions accepts supported config and rejects removed quota options as unsupported', async t => {
   const root = await temporary(t);
   const configPath = join(root, 'config.json');
   const previous = {};
-  for (const key of ['TOKENWISE_CONFIG', 'XDG_CONFIG_HOME', 'TOKENWISE_COOKIE', 'TOKENWISE_CLIENT_TOKEN', 'TOKENWISE_AA_KEY']) {
+  for (const key of ['TOKENWISE_CONFIG', 'XDG_CONFIG_HOME', 'TOKENWISE_AA_KEY']) {
     previous[key] = process.env[key];
     t.after(() => {
       if (previous[key] === undefined) delete process.env[key];
@@ -302,29 +302,25 @@ test('loadOptions accepts explicit quotaSource managed and rejects invalid or co
     });
   }
   process.env.TOKENWISE_CONFIG = configPath;
-  delete process.env.TOKENWISE_COOKIE;
-  delete process.env.TOKENWISE_CLIENT_TOKEN;
   delete process.env.TOKENWISE_AA_KEY;
 
-  const desired = { quotaSource: 'managed', policy: { subscriptions: ['openai'] } };
+  const desired = { policy: { subscriptions: ['openai'] } };
   await writeFile(configPath, JSON.stringify(desired), { mode: 0o600 });
   assert.deepEqual(await loadOptions(), desired);
 
-  for (const [invalid, message] of [
-    [{ quotaSource: 'live' }, /quotaSource/],
-    [{ quotaSource: 'managed', baseUrl: 'http://127.0.0.1:3000' }, /cannot be combined/],
-    [{ quotaSource: 'managed', snapshot: [] }, /cannot be combined/],
-    [{ quotaSource: 'managed', snapshotFile: join(root, 'usage.json') }, /cannot be combined/],
+  for (const invalid of [
+    { quotaSource: 'managed' },
+    { quotaSource: 'live' },
+    { baseUrl: 'http://127.0.0.1:3000' },
+    { snapshot: [] },
+    { snapshotFile: join(root, 'usage.json') },
   ]) {
     await writeFile(configPath, JSON.stringify(invalid), { mode: 0o600 });
-    await assert.rejects(loadOptions(), message);
+    await assert.rejects(loadOptions(), /unsupported option/);
   }
-
-  assert.throws(() => createRouter({ quotaSource: 'live' }), /quotaSource/);
-  assert.throws(() => createRouter({ quotaSource: 'managed', baseUrl: 'http://127.0.0.1:3000' }), /cannot be combined/);
 });
 
-test('router uses managed acquisition and cache only when explicitly requested and never falls back', async t => {
+test('router uses the managed channel by default and never falls back', async t => {
   const stateDir = await temporary(t);
   let time = NOW;
   const calls = [];
@@ -336,7 +332,6 @@ test('router uses managed acquisition and cache only when explicitly requested a
   const catalog = [{ provider: 'openai', id: 'gpt-test', name: 'Test', available: true }];
   const managed = createRouter({
     stateDir,
-    quotaSource: 'managed',
     env: env(),
     fetchImpl,
     now: () => time,
@@ -351,7 +346,7 @@ test('router uses managed acquisition and cache only when explicitly requested a
 
   time += 1_000;
   await managed.route({ models: catalog });
-  assert.equal(calls.length, 1, 'fresh managed readings are cached like live readings');
+  assert.equal(calls.length, 1, 'fresh managed readings are cached');
 
   await managed.route({
     models: catalog,
@@ -364,24 +359,9 @@ test('router uses managed acquisition and cache only when explicitly requested a
     input: { action: 'usage.read', providerId: 'codex' },
   });
 
-  const neverCalls = [];
-  const unmanaged = createRouter({
-    stateDir,
-    env: env(),
-    fetchImpl: async (url, init) => {
-      neverCalls.push({ url, init });
-      throw new Error('must not call managed channel without quotaSource');
-    },
-    now: () => time,
-    decide: input => input.providers,
-  });
-  assert.deepEqual(await unmanaged.route({ models: catalog }), []);
-  assert.equal(neverCalls.length, 0, 'managed env must not activate the source unless requested');
-
   const failingFetch = async () => { throw new Error('must not contact anything'); };
   const missing = createRouter({
     stateDir,
-    quotaSource: 'managed',
     env: {},
     fetchImpl: failingFetch,
     now: () => time,
@@ -389,5 +369,6 @@ test('router uses managed acquisition and cache only when explicitly requested a
   });
   const blocked = await missing.route({ models: catalog });
   assert.equal(blocked.status, 'blocked');
+  assert.match(blocked.reasons[0], /TokenWise needs OpenChamber/);
   assert.equal(calls.length, 2);
 });

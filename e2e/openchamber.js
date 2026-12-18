@@ -1,11 +1,45 @@
 import assert from 'node:assert/strict';
 import { realpath, readFile } from 'node:fs/promises';
-import http from 'node:http';
-import { createRequire } from 'node:module';
+import { createServer } from 'node:http';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { decide } from '../src/policy.js';
-import { readUsage } from '../src/usage.js';
+import { readManagedUsage } from '../src/managed.js';
+
+export const AGENT_TOOL_PATH = '/api/openchamber/agent-tool';
+export const FAKE_AGENT_TOOL_TOKEN = 'fixture-agent-tool-token-not-a-real-secret';
+
+/** Inject the same private usage.read channel into each isolated child. */
+export async function startAgentTool(readAction) {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      requests.push({ method: req.method, path: req.url, headers: req.headers, body });
+      if (req.url !== AGENT_TOOL_PATH || req.method !== 'POST'
+        || req.headers.authorization !== `Bearer ${FAKE_AGENT_TOOL_TOKEN}`
+        || body.tool !== 'openchamber_usage' || body.input?.action !== 'usage.read') {
+        res.writeHead(403).end();
+        return;
+      }
+      const data = await readAction(body.input);
+      res.end(JSON.stringify({ schemaVersion: 1, action: 'usage.read', ok: true, data }));
+    } catch (error) {
+      res.end(JSON.stringify({ schemaVersion: 1, action: 'usage.read', ok: false, error: { message: error.message } }));
+    }
+  });
+  await new Promise((ready, fail) => server.once('error', fail).listen(0, '127.0.0.1', ready));
+  return {
+    env: {
+      OPENCHAMBER_AGENT_TOOL_URL: `http://127.0.0.1:${server.address().port}${AGENT_TOOL_PATH}`,
+      OPENCHAMBER_AGENT_TOOL_TOKEN: FAKE_AGENT_TOOL_TOKEN,
+    },
+    requests,
+    close: () => new Promise(resolve => server.close(resolve)),
+  };
+}
 
 async function installedPackage() {
   if (process.env.OPENCHAMBER_WEB_ROOT) return resolve(process.env.OPENCHAMBER_WEB_ROOT);
@@ -18,20 +52,19 @@ async function installedPackage() {
 export async function checkOpenChamber(test) {
   const root = await installedPackage();
   if (!root) return false;
-  await test('OpenChamber 2.10.2 quota routes and usage.read preserve subscription and scoped limits', async () => {
+  await test('OpenChamber 2.10.2 usage.read preserves subscription and scoped limits', async () => {
     const packageFile = join(root, 'package.json');
     const { version } = JSON.parse(await readFile(packageFile, 'utf8'));
     assert.equal(version, '2.10.2');
     const native = file => import(pathToFileURL(join(root, 'build/server/lib', file)).href);
-    const [{ registerQuotaRoutes }, { createUsageReadAction }, { buildResult }, { codexUsageWindows },
+    const [{ createUsageReadAction }, { buildResult }, { codexUsageWindows },
       { toClaudeUsage }, { parseOpenCodeGoUsage }] = await Promise.all([
-      native('quota/routes.js'), native('openchamber-control/usage-read.js'),
+      native('openchamber-control/usage-read.js'),
       native('quota/utils/formatters.js'), native('quota/providers/codex-usage.js'),
       native('quota/providers/claude/transforms.js'), native('quota/providers/opencode-go.js'),
     ]);
 
     // Exercise installed OpenChamber code with fabricated upstream meter data.
-    // Only the two read endpoints run; no provider credentials are accessed.
     const resetAt = Date.now() + 3_600_000;
     const resetSeconds = Math.floor(resetAt / 1_000);
     const resetISO = new Date(resetAt).toISOString();
@@ -53,37 +86,29 @@ export async function checkOpenChamber(test) {
         providerId, providerName: providerId, ok: true, configured: true, usage: usage.get(providerId),
       }),
     };
-    const app = createRequire(packageFile)('express')();
-    registerQuotaRoutes(app, { getQuotaProviders: async () => quota });
-    const server = http.createServer(app);
-    await new Promise((ready, fail) => server.once('error', fail).listen(0, '127.0.0.1', ready));
+    let enabled = true;
+    const tool = await startAgentTool(createUsageReadAction({
+      readSettings: async () => ({ agentUsageToolEnabled: enabled }), loadQuota: async () => quota,
+    }));
     try {
-      const readAction = createUsageReadAction({
-        readSettings: async () => ({ agentUsageToolEnabled: true }), loadQuota: async () => quota,
-      });
-      const baseUrl = `http://127.0.0.1:${server.address().port}`;
-      const verify = providers => {
-        const model = (provider, id, name) => ({ provider, id, name, available: true });
-        const models = [
-          model('openai', 'gpt-fixture', 'GPT fixture'),
-          model('claude-agent', 'opus', 'Opus 5.5 (1M context)'),
-          model('opencode-go', 'deepseek-v4.1-flash', 'Go fixture'),
-        ];
-        for (const [provider, id, expected] of models.map(({ provider, id }) =>
-          [provider, id, provider === 'claude-agent' ? 'blocked' : 'route'])) {
-          const decision = decide({
-            models, providers, override: { providerID: provider, id },
-            policy: { subscriptions: ['openai', 'claude-agent', 'opencode-go'] },
-          });
-          assert.equal(decision.status, expected, decision.reasons.join(' '));
-        }
-      };
-      verify(await readUsage({ baseUrl }));
-      verify(await readUsage({ snapshot: {
-        schemaVersion: 1, action: 'usage.read', ok: true, data: await readAction(),
-      } }));
+      const providers = await readManagedUsage({ env: tool.env });
+      const model = (provider, id, name) => ({ provider, id, name, available: true });
+      const models = [
+        model('openai', 'gpt-fixture', 'GPT fixture'),
+        model('claude-agent', 'opus', 'Opus 5.5 (1M context)'),
+        model('opencode-go', 'deepseek-v4.1-flash', 'Go fixture'),
+      ];
+      for (const { provider, id } of models) {
+        const decision = decide({
+          models, providers, override: { providerID: provider, id },
+          policy: { subscriptions: ['openai', 'claude-agent', 'opencode-go'] },
+        });
+        assert.equal(decision.status, provider === 'claude-agent' ? 'blocked' : 'route', decision.reasons.join(' '));
+      }
+      enabled = false;
+      await assert.rejects(readManagedUsage({ env: tool.env }), /disabled.*Usage limits \(the agent usage tool\)/);
     } finally {
-      await new Promise((done, fail) => server.close(error => error ? fail(error) : done()));
+      await tool.close();
     }
   });
   return true;
