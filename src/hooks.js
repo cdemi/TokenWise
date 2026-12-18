@@ -359,10 +359,10 @@ export async function installHooks(ctx, {
         throw blocked('the model request does not match the approved session route.');
       }
       if (!ticket.admitted) {
+        // Keep this timer referenced: it must settle the request if no inbox event arrives.
         let timer;
         await Promise.race([ticket.admission.promise, new Promise(resolve => {
           timer = setTimeout(resolve, admissionWaitMs);
-          timer.unref?.();
         })]).finally(() => clearTimeout(timer));
         if (!ticket.admitted) {
           if (managed.get(sessionID) === ticket) managed.delete(sessionID);
