@@ -2,11 +2,11 @@
 
 ## Development setup
 
-Run development commands from a source checkout at the repository root with Node.js 22+. `npm test` and the `e2e` scripts are checkout checks, not commands for an installed plugin directory or tarball.
+Run development commands from a source checkout at the repository root with Node.js 22+. Use the latest patch of the Node line you are testing. In this workspace, install and run OpenCode only inside disposable Docker containers. This includes `npm test`, which can start OpenCode for registration discovery.
 
-- `npm test` runs the offline unit and CLI suite. The live endpoint smoke test is opt-in via `TOKENWISE_LIVE=1 npm test`.
+- Inside Docker, `npm test` runs the offline unit and CLI suite and checks plugin discovery when a supported OpenCode is on `PATH`. The live endpoint smoke test is opt-in and excluded from isolated validation.
 - `node e2e/setup.js` runs the installer, doctor, CLI routing and uninstall in temporary user directories, both with a mock Agent usage tool and without an injected connection.
-- `node e2e/opencode.js` requires OpenCode 2.5.1 or 2.6.x on `PATH` (or set `OPENCODE_BIN` to a specific binary). It runs the plugin with a simulated OpenChamber connection, synthetic quota, and local mock models. If OpenChamber 2.10.2 is installed (`openchamber` on `PATH` or `OPENCHAMBER_WEB_ROOT` pointing to the package root), `e2e/openchamber.js` also checks the installed `usage.read` action with fabricated data.
+- `node e2e/opencode.js` requires OpenCode 2.5.1 or 2.6.x on `PATH` (or set `OPENCODE_BIN` to a specific binary). It runs the plugin with a simulated OpenChamber connection, synthetic quota, and local mock models. If `@openchamber/web` is installed in the test environment (`openchamber` on `PATH` or `OPENCHAMBER_WEB_ROOT` pointing to the package root), the suite also checks its installed `usage.read` action with fabricated data.
 
 ## Offline demo
 
@@ -18,7 +18,7 @@ printf '{"prompt":"Summarize the release notes"}\n' | node bin/tokenwise.js rout
 
 ## Local checks
 
-Before sending changes, run `npm test`, `node e2e/setup.js`, `node e2e/opencode.js`, `git diff --check`, and `npm pack --dry-run`. Test OpenCode 2.5.1 and the latest 2.6.x patch, and use Node 22 as well as your current runtime. Keep model and quota fixtures isolated from the developer's OpenChamber connection.
+Run `npm test`, `node e2e/setup.js`, and `node e2e/opencode.js` serially in disposable Docker with a read-only checkout, `--cpus=2 --memory=4g --pids-limit=512`, isolated HOME/XDG directories, and loopback-only networking after installation. Use `nice -n 19 ionice -c3 timeout 900` for heavy checks; stop if a check hangs or the one-minute load exceeds 8. Test the 2.5.1 compatibility baseline and the version in [the CI manifest](.github/ci/package.json), on Node 22 and the current LTS. Also run `git diff --check` and `npm pack --dry-run`.
 
 Do not commit credentials, local config, or state. OpenChamber supplies the agent usage tool connection; enable it under OpenChamber Settings → General → Usage limits (the agent usage tool). Never copy it into a fixture. `examples/tokenwise.config.json` is a synthetic sample only.
 
@@ -32,7 +32,10 @@ On npm, open **@cdemi/tokenwise → Settings → Trusted publisher**. Select **G
 
 ### CI behavior
 
-- Pull requests and all pushes test Node.js 22 and the current LTS (`lts/*`) with OpenCode 2.5.1 and 2.6.4. Each job installs the pinned `@opencode/cli` into `$RUNNER_TEMP/opencode` before running `npm test`, `npm pack --dry-run`, `node e2e/setup.js`, and `node e2e/opencode.js`.
+- Pull requests and pushes test the latest patches of Node.js 22 and the current LTS (`lts/*`). The current OpenCode job uses `npm ci` with the [CI-only lockfile](.github/ci/package-lock.json); the separate 2.5.1 job preserves the bundled host from OpenChamber 2.10.2. Each job runs the actual Linux CLI binary, with npm lifecycle scripts disabled, for plugin discovery and routing tests. Both also run setup E2E and the package dry run.
+- [Dependabot](.github/dependabot.yml) groups routine updates monthly for npm CI tooling and GitHub Actions, one group per ecosystem. Security updates remain alert-driven through the repository's Dependabot settings. Review upstream release notes and security advisories, keep Actions on verified full commit SHAs, and require passing PR tests before merging. A new OpenCode line also needs an explicit compatibility review if the version guard rejects it.
+- The [Dependabot reviewer runbook](docs/dependabot-review.md) describes the external precheck, per-head holds, and guarded squash merge.
+- Dependency PRs use the regular `pull_request` CI with read-only permissions, no persisted checkout credentials, and no secret inputs. Publishing runs only on the existing eligible push branches and uses the current LTS with its bundled npm. OpenChamber remains an external integration; its optional adapter check uses a separately installed copy.
 - Workflows run with `contents: read` by default, a concurrency group per ref, and pinned action commits. Only the `publish` job receives `contents: write` and `id-token: write`.
 
 ### Versioning and publishing rules

@@ -52,10 +52,11 @@ async function installedPackage() {
 export async function checkOpenChamber(test) {
   const root = await installedPackage();
   if (!root) return false;
-  await test('OpenChamber 2.10.2 usage.read preserves subscription and scoped limits', async () => {
-    const packageFile = join(root, 'package.json');
-    const { version } = JSON.parse(await readFile(packageFile, 'utf8'));
-    assert.equal(version, '2.10.2');
+  await test('Installed OpenChamber usage.read preserves subscription and scoped limits', async () => {
+    const { name, version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+    assert.equal(name, '@openchamber/web');
+    assert.match(version, /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/);
+    console.log(`Checking OpenChamber ${version} quota adapter`);
     const native = file => import(pathToFileURL(join(root, 'build/server/lib', file)).href);
     const [{ createUsageReadAction }, { buildResult }, { codexUsageWindows },
       { toClaudeUsage }, { parseOpenCodeGoUsage }] = await Promise.all([

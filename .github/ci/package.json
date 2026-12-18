@@ -1,0 +1,7 @@
+{
+  "name": "tokenwise-ci",
+  "private": true,
+  "devDependencies": {
+    "@opencode/cli": "2.6.4"
+  }
+}

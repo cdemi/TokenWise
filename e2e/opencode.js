@@ -1236,7 +1236,7 @@ async function main() {
   const version = checkOpencodeVersion();
   log(`OpenCode ${version}; isolated root under temp directory; all providers loopback-only.`);
   await runActual();
-  if (!await checkOpenChamber(test)) log('SKIP OpenChamber contract: install 2.10.2 or set OPENCHAMBER_WEB_ROOT.');
+  if (!await checkOpenChamber(test)) log('SKIP OpenChamber contract: install @openchamber/web or set OPENCHAMBER_WEB_ROOT.');
   const failed = results.filter((result) => !result.ok);
   log('');
   log(`Summary: ${results.length - failed.length}/${results.length} checks passed.`);

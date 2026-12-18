@@ -24,22 +24,45 @@ jobs:
           - 'lts/*'
         opencode:
           - '2.5.1'
-          - '2.6.4'
+          - 'current'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Verify PR ${{ github.event.number }} against ${{ github.event.pull_request.base.sha }}"
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          parents=$(git cat-file -p HEAD | sed -n '/^$/q; s/^parent //p')
+          test "$parents" = "$(printf '%s\n%s' "$BASE_SHA" "$HEAD_SHA")"
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
+          check-latest: true
           package-manager-cache: false
-      - name: Install OpenCode hermetically
+      - name: Install locked OpenCode CLI
+        if: matrix.opencode == 'current'
+        run: |
+          npm ci --prefix .github/ci --ignore-scripts --no-audit --no-fund
+          bin="$GITHUB_WORKSPACE/.github/ci/node_modules/@opencode/cli-linux-x64/bin"
+          test -x "$bin/opencode"
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "OPENCODE_BIN=$bin/opencode" >> "$GITHUB_ENV"
+      - name: Install OpenCode compatibility baseline
+        if: matrix.opencode != 'current'
         env:
           OPENCODE_VERSION: ${{ matrix.opencode }}
         run: |
-          set -euo pipefail
-          npm install --no-audit --no-fund --no-save --no-package-lock --prefix "$RUNNER_TEMP/opencode" "@opencode/cli@$OPENCODE_VERSION"
-          echo "$RUNNER_TEMP/opencode/node_modules/.bin" >> "$GITHUB_PATH"
+          npm install --ignore-scripts --no-audit --no-fund --no-save --no-package-lock --prefix "$RUNNER_TEMP/opencode" "@opencode/cli-linux-x64@$OPENCODE_VERSION"
+          bin="$RUNNER_TEMP/opencode/node_modules/@opencode/cli-linux-x64/bin"
+          test -x "$bin/opencode"
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "OPENCODE_BIN=$bin/opencode" >> "$GITHUB_ENV"
       - name: Run unit and plugin discovery tests
         run: npm test
       - name: Build package (dry-run pack)
@@ -68,10 +91,12 @@ jobs:
         with:
           # Full history and tags are needed to build the release changelog.
           fetch-depth: 0
+          persist-credentials: false
       - name: Set up Node.js for publishing
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: 'lts/*'
+          check-latest: true
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
       - name: Compute release version

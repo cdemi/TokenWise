@@ -5,7 +5,7 @@ See [README.md](../README.md) for installation and usage, [architecture.md](arch
 
 ## Check setup
 
-1. In OpenChamber 2.10.2 enable the agent usage tool: **OpenChamber Settings → General → Usage limits (the agent usage tool)**. Sign in to at least one supported subscription and disable paid overage, extra usage, and credits.
+1. In a [supported OpenChamber version](../README.md#requirements), enable the agent usage tool: **OpenChamber Settings → General → Usage limits (the agent usage tool)**. Sign in to at least one supported subscription and disable paid overage, extra usage, and credits.
 2. Run `npx @cdemi/tokenwise install` as the user running OpenChamber. In a regular terminal select the IDs yourself, for example `--providers openai` for ChatGPT. Keep the same `TOKENWISE_CONFIG` path if you use one; rerunning `install` refreshes the plugin copy.
 3. Restart the managed OpenCode instance (2.5.1 or 2.6.x). Run `npx @cdemi/tokenwise doctor` for local checks. Exit 3 means the checks passed but this shell has no tool connection. A disabled or broken connection instead reports not ready (exit 2).
 4. Send `tokenwise: Explain the project layout` in OpenChamber. On a block, inspect `npx @cdemi/tokenwise explain <sessionID>`. The plugin can verify quota only in the managed runtime.
