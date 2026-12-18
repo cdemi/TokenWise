@@ -1,4 +1,4 @@
-# TokenWise
+# <img src="https://raw.githubusercontent.com/cdemi/TokenWise/master/assets/icon.svg" alt="" width="40" height="40" align="absmiddle"> TokenWise
 
 [![npm version](https://img.shields.io/npm/v/@cdemi/tokenwise.svg)](https://www.npmjs.com/package/@cdemi/tokenwise)
 [![CI](https://github.com/cdemi/TokenWise/actions/workflows/ci.yml/badge.svg)](https://github.com/cdemi/TokenWise/actions/workflows/ci.yml)
