@@ -9,6 +9,10 @@
 
 TokenWise is a plugin for [OpenCode](https://opencode.ai), the AI coding agent, and for [OpenChamber](https://github.com/openchamber/openchamber), its desktop/web interface. It automatically chooses which AI provider, model, and reasoning effort to use for each task across the subscriptions you already have — ChatGPT, Claude, and OpenCode Go — based on how hard the task is and how much quota is left. If no subscription can take the task safely, it stops and explains why instead of using paid overage or pay-as-you-go credits.
 
+![OpenChamber shows a SQLite migration prompt routed to DeepSeek V4.1 Flash at max effort, with a tokenwise-prefixed follow-up in the composer](https://raw.githubusercontent.com/cdemi/TokenWise/master/assets/screenshots/openchamber-routing.png)
+
+*OpenChamber after TokenWise picked DeepSeek V4.1 Flash at `max` effort for a migration plan. The composer shows a draft follow-up. This local demo uses simulated subscriptions and a mock model response.*
+
 ## Why
 
 - **One prompt, several subscriptions.** Manually deciding between ChatGPT, Claude, and OpenCode Go for every task gets old fast.
@@ -64,6 +68,10 @@ tokenwise doctor
 
 `doctor` is read-only, prints no secrets, and exits `0` ready, `2` not ready, `3` pending (managed quota can only be verified inside OpenChamber), or `1` on error.
 
+![Terminal shows the npm installer registering the TokenWise plugin and doctor reporting ready with fresh quota](https://raw.githubusercontent.com/cdemi/TokenWise/master/assets/screenshots/install-doctor.png)
+
+*The published npm installer and `doctor` in a local demo with simulated subscriptions and quota.*
+
 ### OpenChamber users (managed mode)
 
 Enable OpenChamber's **Agent usage tool** setting (`usage.read`), then:
@@ -100,6 +108,10 @@ printf '{"prompt":"Summarize the release notes"}\n' | npx @cdemi/tokenwise route
 
 Select the **`tokenwise`** agent, or start a prompt with `tokenwise:`. A prefixed prompt opts the session in, and follow-up prompts stay routed until you turn routing off. The directive is stripped before the prompt reaches the model. Commands below use `tokenwise`; without a global install, run `npx @cdemi/tokenwise` instead (or `node bin/tokenwise.js` from a checkout).
 
+![OpenCode shows the Tokenwise agent selected and the session’s switch to DeepSeek V4.1 Flash at Max effort](https://raw.githubusercontent.com/cdemi/TokenWise/master/assets/screenshots/opencode-agent.png)
+
+*The OpenCode web UI shows the model switch and the Tokenwise agent in the picker. This local demo uses simulated subscriptions and a mock model response.*
+
 | Prompt | Effect |
 | --- | --- |
 | `tokenwise: <prompt>` or `tokenwise: -- <prompt>` | Route this prompt and keep the session opted in |
@@ -123,6 +135,15 @@ To see why a model was picked, inspect the latest saved decision for a session:
 ```bash
 tokenwise explain <sessionID>
 ```
+
+<details>
+<summary>See the saved routing decision for the SQLite migration prompt</summary>
+
+![TokenWise explain output shows OpenCode Go, DeepSeek V4.1 Flash at max effort, complex task classification, and 80 percent quota remaining](https://raw.githubusercontent.com/cdemi/TokenWise/master/assets/screenshots/explain-route.png)
+
+*The saved decision from the same local demo with simulated subscriptions. It records the selected model and effort, the reason for the choice, and the quota used in the decision.*
+
+</details>
 
 A real example generated from offline synthetic demo data (timestamps vary):
 
