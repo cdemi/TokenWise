@@ -1,6 +1,6 @@
 # TokenWise architecture
 
-TokenWise targets OpenChamber 2.10.2. Its managed OpenCode 2.5.1 instance hosts the plugin and supplies a private agent usage tool connection from OpenChamber Settings → General → Usage limits (the agent usage tool). `usage.read` is the only live quota source; neither local history nor CLI replay data can authorize a plugin request.
+TokenWise targets OpenChamber 2.10.2 and supports OpenCode 2.5.1 (the bundled host) and 2.6.x. The managed instance hosts the server plugin and supplies a private agent usage tool connection from OpenChamber Settings → General → Usage limits (the agent usage tool). `usage.read` is the only live quota source; neither local history nor CLI replay data can authorize a plugin request.
 
 The repository's tests and demos do not touch live configuration. `install` writes only TokenWise's own user config and copies a self-contained plugin runtime under OpenCode's user plugins directory (`$XDG_CONFIG_HOME/opencode/plugins/tokenwise`); it never edits `opencode.json` or provider billing settings. See [README.md](../README.md) for installation and [handover.md](handover.md) for recovery, troubleshooting, and known limits.
 
@@ -21,7 +21,7 @@ The repository's tests and demos do not touch live configuration. `install` writ
 | `src/registration.js` | Self-contained plugin copy registration at `$XDG_CONFIG_HOME/opencode/plugins/tokenwise`, with sha256 ownership marker, idempotent updates, and refusal to overwrite competing or unexpected trees. |
 | `src/managed.js` | Managed OpenChamber usage reader through the host-injected loopback `/api/openchamber/agent-tool` endpoint and token (`openchamber_usage` / `usage.read`). |
 | `bin/tokenwise.js` | Setup (`install`, `doctor`, `uninstall`), dry-run routing, explanation, and explicit feedback CLI. |
-| `e2e/` | Installed OpenCode 2.5.1 and OpenChamber 2.10.2 contract checks plus isolated setup acceptance (`e2e/setup.js`). |
+| `e2e/` | Installed OpenCode 2.5.1 and 2.6.x host checks, an optional OpenChamber 2.10.2 quota contract check, and isolated setup acceptance (`e2e/setup.js`). |
 | `test/` | Offline unit, CLI, hook, catalog, usage, setup, registration, managed, and intelligence tests. |
 
 ## Request lifecycle
@@ -59,7 +59,7 @@ Fetches are fixed HTTPS GETs with 5-second timeouts, bounded response bodies, re
 | Decision | Reason and consequence |
 | --- | --- |
 | Do not build on OpenChamber Auto | OpenChamber 2.10.2 Auto routing has fixed built-in categories plus user categories, a single-choice classifier, per-category model/variant/agent, and a fallback. It has no subscription, quota, capability, or observation awareness, so TokenWise owns routing. |
-| `experimental.model.resolve` is a gate only | OpenCode 2.5.1 resolves same-provider model references after the hook; changing provider yields no resolution (`ModelUnavailableError`). Cross-provider changes use `session.switchModel` at admission/retry. |
+| `experimental.model.resolve` is a gate only | OpenCode resolves same-provider model references after the hook; changing provider yields no resolution (`ModelUnavailableError`). Cross-provider changes use `session.switchModel` at admission/retry. |
 | Native subagents vs OpenChamber ownWork/lead | OpenCode's native `subagent` tool prefixes child prompts with `You are a subagent spawned by another session.`; TokenWise's `tool.execute.before` adds a `tokenwise: pin ... --` directive without changing the tool's own model pin. OpenChamber `ownWork` creates nested operator-child sessions whose owner-selected model pin is preserved; conflicting pins are rejected. OpenChamber `lead` sessions carry `metadata.openchamber.lead`; lead and `ownWork` are mutually exclusive and lead is user-created. |
 | Pool/round/workflow protection | TokenWise skips `poolId`, `roundId`, and `workflow-agent` sessions, matching OpenChamber's own limit failover refusal for pool/round sessions. Owner-managed assignments remain untouched. |
 | Agent usage tool | OpenChamber injects `OPENCHAMBER_AGENT_TOOL_URL` and `OPENCHAMBER_AGENT_TOOL_TOKEN` into the managed runtime. TokenWise validates the endpoint, rejects redirects, and sends a bearer-authenticated `usage.read` POST, scoped to `providerId` for a single-provider check. The connection is never written to config or state. |

@@ -1,6 +1,6 @@
-// Catalog normalization and OpenCode v2.5.1 plugin-context discovery.
+// Catalog normalization and OpenCode V2 plugin-context discovery.
 //
-// Verified against the upstream v2.5.1 plugin API:
+// Verified against the upstream v2.5.1 and v2.6.x plugin APIs:
 // - ctx.model.list() -> { location, data: Model.Info[] }. Passing no input uses
 //   the plugin's current location; results are chat models of available
 //   providers.
@@ -392,7 +392,7 @@ async function readIntegrations(ctx, providerIDs) {
 
 /**
  * Discover the current location's normalized catalog through the OpenCode
- * v2.5.1 plugin context. Subscription confirmation is intentionally NOT read
+ * V2 plugin context. Subscription confirmation is intentionally NOT read
  * here: the plugin receives the unmodified host ctx (no plugin options), and
  * the router's own user-config policy decides which providers are subscribed.
  * This function performs no transforms, activations, credential resolution, or

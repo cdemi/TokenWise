@@ -6,7 +6,7 @@ Run development commands from a source checkout at the repository root with Node
 
 - `npm test` runs the offline unit and CLI suite. The live endpoint smoke test is opt-in via `TOKENWISE_LIVE=1 npm test`.
 - `node e2e/setup.js` runs the installer, doctor, CLI routing and uninstall in temporary user directories, both with a mock Agent usage tool and without an injected connection.
-- `node e2e/opencode.js` requires OpenCode 2.5.1 on `PATH`. It runs the plugin with a simulated OpenChamber connection, synthetic quota, and local mock models. If OpenChamber 2.10.2 is installed (`openchamber` on `PATH` or `OPENCHAMBER_WEB_ROOT` pointing to the package root), `e2e/openchamber.js` also checks the installed `usage.read` action with fabricated data.
+- `node e2e/opencode.js` requires OpenCode 2.5.1 or 2.6.x on `PATH` (or set `OPENCODE_BIN` to a specific binary). It runs the plugin with a simulated OpenChamber connection, synthetic quota, and local mock models. If OpenChamber 2.10.2 is installed (`openchamber` on `PATH` or `OPENCHAMBER_WEB_ROOT` pointing to the package root), `e2e/openchamber.js` also checks the installed `usage.read` action with fabricated data.
 
 ## Offline demo
 
@@ -18,7 +18,7 @@ printf '{"prompt":"Summarize the release notes"}\n' | node bin/tokenwise.js rout
 
 ## Local checks
 
-Before sending changes, run `npm test`, `node e2e/setup.js`, `node e2e/opencode.js`, `git diff --check`, and `npm pack --dry-run`. Use Node 22 as well as your current runtime. Keep model and quota fixtures isolated from the developer's OpenChamber connection.
+Before sending changes, run `npm test`, `node e2e/setup.js`, `node e2e/opencode.js`, `git diff --check`, and `npm pack --dry-run`. Test OpenCode 2.5.1 and the latest 2.6.x patch, and use Node 22 as well as your current runtime. Keep model and quota fixtures isolated from the developer's OpenChamber connection.
 
 Do not commit credentials, local config, or state. OpenChamber supplies the agent usage tool connection; enable it under OpenChamber Settings → General → Usage limits (the agent usage tool). Never copy it into a fixture. `examples/tokenwise.config.json` is a synthetic sample only.
 
@@ -32,8 +32,7 @@ On npm, open **@cdemi/tokenwise → Settings → Trusted publisher**. Select **G
 
 ### CI behavior
 
-- Pull requests and all pushes run the `test` job on Node.js 22 and the current LTS (`lts/*`): `npm test`, then `npm pack --dry-run` as the build artifact check.
-- The same job installs OpenCode 2.5.1 hermetically into `$RUNNER_TEMP/opencode` from `@opencode/cli@2.5.1` and runs `node e2e/setup.js` and `node e2e/opencode.js`. If that install fails, both e2e steps are skipped and a notice is written to the job summary.
+- Pull requests and all pushes test Node.js 22 and the current LTS (`lts/*`) with OpenCode 2.5.1 and 2.6.4. Each job installs the pinned `@opencode/cli` into `$RUNNER_TEMP/opencode` before running `npm test`, `npm pack --dry-run`, `node e2e/setup.js`, and `node e2e/opencode.js`.
 - Workflows run with `contents: read` by default, a concurrency group per ref, and pinned action commits. Only the `publish` job receives `contents: write` and `id-token: write`.
 
 ### Versioning and publishing rules

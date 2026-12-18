@@ -2,7 +2,7 @@ import { createRouter, loadOptions } from './router.js';
 import { catalog } from './catalog.js';
 import { installHooks } from './hooks.js';
 
-// Plugin.define is an identity function in OpenCode 2.5.1. Export its
+// Plugin.define is an identity function in OpenCode 2.5.1 and 2.6.x. Export its
 // portable server shape without making the CLI install the server SDK.
 export default {
   id: 'tokenwise',

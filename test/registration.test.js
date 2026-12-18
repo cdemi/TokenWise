@@ -81,15 +81,12 @@ function isolatedEnv(root, configHome, extra = {}) {
   };
 }
 
-function opencodeVersion() {
+function opencodeVersion(root, configHome) {
   const child = spawnSync('opencode', ['--version'], {
     encoding: 'utf8',
     timeout: 15_000,
-    env: {
-      PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
-      HOME: path.join(tmpdir(), 'tokenwise-version-home'),
-      LANG: 'C.UTF-8',
-    },
+    cwd: root,
+    env: isolatedEnv(root, configHome),
   });
   if (child.error || child.status !== 0) return undefined;
   return (child.stdout || '').trim().split(/\s+/).pop()?.replace(/^v/, '');
@@ -399,12 +396,7 @@ test('pluginStatus is read-only and detects tampered or incomplete managed regis
   }
 });
 
-test('OpenCode 2.5.1 discovers the registered copy in an OpenChamber managed-config sandbox without model calls', async t => {
-  const version = opencodeVersion();
-  if (version !== '2.5.1') {
-    t.skip(`OpenCode 2.5.1 is required for sandbox discovery test (found ${version ?? 'none'})`);
-    return;
-  }
+test('OpenCode discovers the registered copy in an OpenChamber managed-config sandbox without model calls', async t => {
   const root = await makeTempRoot('tokenwise-registration-opencode-');
   let server;
   try {
@@ -413,6 +405,11 @@ test('OpenCode 2.5.1 discovers the registered copy in an OpenChamber managed-con
     const project = path.join(root, 'project');
     const managedDir = path.join(root, 'managed-instance');
     await mkdir(path.join(home, 'tmp'), { recursive: true });
+    const version = opencodeVersion(root, configHome);
+    if (!/^(?:2\.5\.1|2\.6\.\d+)$/.test(version)) {
+      t.skip(`OpenCode 2.5.1 or 2.6.x is required for sandbox discovery (found ${version ?? 'none'})`);
+      return;
+    }
     await mkdir(project, { recursive: true });
     await mkdir(managedDir, { recursive: true });
     await mkdir(configHome, { recursive: true });

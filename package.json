@@ -40,7 +40,7 @@
   ],
   "engines": {
     "node": ">=22",
-    "opencode": "2.5.1"
+    "opencode": "2.5.1 || ~2.6.0"
   },
   "scripts": {
     "test": "node --test test/*.test.js .github/scripts/*.test.js",

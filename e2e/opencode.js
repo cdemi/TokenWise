@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * TokenWise on OpenChamber's pinned OpenCode runtime with a fake agent usage tool.
+ * TokenWise on supported OpenCode runtimes with a fake OpenChamber agent usage tool.
  *
  *   node e2e/opencode.js [--plugin <path>] [--verbose]
  *
@@ -27,7 +27,6 @@ import { checkOpenChamber, startAgentTool } from './openchamber.js';
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 const OPENCODE_BIN = process.env.OPENCODE_BIN || 'opencode';
-const REQUIRED_OPENCODE_VERSION = '2.5.1';
 const FAKE_CLAUDE_KEY = 'dummy-tokenwise-claude-key';
 const FAKE_GO_KEY = 'dummy-tokenwise-go-key';
 const CHILD_HEADER = 'You are a subagent spawned by another session.';
@@ -164,18 +163,17 @@ function isolatedEnv(homeRoot, extra = {}) {
 }
 
 function checkOpencodeVersion() {
+  const home = path.join(tempRoot, 'home');
   const child = spawnSync(OPENCODE_BIN, ['--version'], {
     encoding: 'utf8',
     timeout: 15_000,
-    env: {
-      PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
-      HOME: path.join(tempRoot, 'home'),
-      LANG: 'C.UTF-8',
-    },
+    cwd: tempRoot,
+    env: isolatedEnv(home),
   });
   if (child.error) throw new Error(`Unable to run ${OPENCODE_BIN}: ${child.error.message}`);
   const version = (child.stdout || '').trim().split(/\s+/).pop()?.replace(/^v/, '');
-  assertEqual(version, REQUIRED_OPENCODE_VERSION, 'OpenCode version must match the pinned host version');
+  assert(child.status === 0 && /^(?:2\.5\.1|2\.6\.\d+)$/.test(version),
+    `Expected OpenCode 2.5.1 or 2.6.x from ${OPENCODE_BIN}, got ${version || child.stderr}`);
   return version;
 }
 
@@ -215,7 +213,7 @@ function providerConfig(mockPort) {
         baseURL: `http://127.0.0.1:${mockPort}/opencode-go/v1`,
         encoding: 'none',
       },
-      // The 2.5.1 bundled catalog maps this override into the available
+      // The bundled catalog maps this override into the available
       // opencode-go/deepseek-v4.1-flash route; all catalog models inherit the
       // loopback baseURL above.
       models: {
@@ -1234,12 +1232,7 @@ async function main() {
   }
   tempRoot = await mkdtemp(path.join(tmpdir(), 'tokenwise-e2e-'));
   await chmod(tempRoot, 0o700);
-  for (const directory of [
-    path.join(tempRoot, 'home'),
-    path.join(tempRoot, 'tmp'),
-  ]) {
-    await mkdir(directory, { recursive: true });
-  }
+  await mkdir(path.join(tempRoot, 'home', 'tmp'), { recursive: true });
   const version = checkOpencodeVersion();
   log(`OpenCode ${version}; isolated root under temp directory; all providers loopback-only.`);
   await runActual();

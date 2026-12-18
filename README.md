@@ -14,7 +14,7 @@ It checks remaining quota, keeps a reserve, and ranks eligible models by task fi
 ## Requirements
 
 - **Node.js 22 or newer.**
-- **[OpenChamber](https://github.com/openchamber/openchamber) 2.10.2** with its managed OpenCode 2.5.1 instance. TokenWise runs as a plugin inside that instance and reads live quota only through **OpenChamber Settings → General → Usage limits (the agent usage tool)**.
+- **[OpenChamber](https://github.com/openchamber/openchamber) 2.10.2** with its managed OpenCode instance. The TokenWise server plugin supports OpenCode **2.5.1** (bundled with OpenChamber 2.10.2) and **2.6.x**. Live quota is available only through **OpenChamber Settings → General → Usage limits (the agent usage tool)**.
 - **At least one supported subscription signed in and reporting fresh quota:**
   - ChatGPT/Codex — provider ID `openai`
   - Claude — provider ID `claude-agent`

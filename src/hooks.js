@@ -480,7 +480,7 @@ export async function installHooks(ctx, {
         ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
       });
       // Auxiliary requests share the retry hook. Only a primary model
-      // dispatch may switch. The 2.5.1 runner reports its first retry as
+      // dispatch may switch. OpenCode reports its first retry as
       // attempt 2 even though the conceptual initial dispatch is attempt 1.
       if (!failover || entry.input.override || entry.switched || event.attempt !== 2
         || !safeToSwitch(error, dispatch)) return;
