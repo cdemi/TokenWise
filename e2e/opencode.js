@@ -23,6 +23,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkOpenChamber, startAgentTool } from './openchamber.js';
+import { skillID, tokenwiseSkills } from './discovery.js';
+import { createRouter } from '../src/router.js';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -644,11 +646,12 @@ async function startOpencodeServer({ name, mock, plugins, tokenwiseConfigPath })
         return '';
       }
     },
-    async createSession({ title, model = { providerID: 'claude-agent', id: 'test', variant: 'low' }, parentID, metadata } = {}) {
+    async createSession({ title, model = { providerID: 'claude-agent', id: 'test', variant: 'low' }, parentID, metadata, permissions } = {}) {
       const body = {
         title: title || `${name} session`,
         model,
         metadata,
+        permissions,
         location: { directory: projectDir },
       };
       if (parentID) {
@@ -873,6 +876,20 @@ async function runActual() {
     let activeSession;
     let chosenModel;
 
+    await test('GET /api/skill lists exactly one managed TokenWise skill without querying quota', async () => {
+      const before = mock.tool.requests.length;
+      await waitFor(async () => (await server.api('GET', '/api/plugin')).json?.data?.length > 0,
+        { message: 'location plugin activation' });
+      const response = await server.api('GET', '/api/skill');
+      assertEqual(response.status, 200, 'skill discovery must succeed');
+      const found = tokenwiseSkills(response.json.data);
+      assertEqual(found.length, 1, 'skill discovery must return one managed skill');
+      assertEqual(found[0].path, `skill://${skillID}/SKILL.md`, 'skill location must be virtual');
+      assert(found[0].description.includes('diagnose subscription quota or failover'), 'skill discovery must include the trigger');
+      assert(found[0].content.startsWith('# Operate TokenWise in OpenChamber\n'), 'skill discovery must include the Markdown body');
+      assertEqual(mock.tool.requests.length, before, 'listing skills must not query quota');
+    });
+
     await test('the unwrapped plugin blocks configured providers impersonating subscriptions', async () => {
       const state = await writeTokenWiseFiles(path.join(tempRoot, 'untrusted'), {
         config: { policy: { subscriptions: ['opencode-go', 'claude-agent'] } },
@@ -942,6 +959,50 @@ async function runActual() {
       const observerEntry = await waitForObserverHook(observerLogPath, (entry) => entry.hook === 'prompt' && entry.sessionID === session.id, 'observer prompt log for active prompt');
       assertEqual(observerEntry.text, 'architect a multi-step migration plan', 'observer registered after TokenWise must see stripped, processed prompt');
       await assertSuccessfulObservation(tw.stateDir, chosenModel, 'routed lead prompt');
+    });
+
+    await test('native skill tool loads guidance on demand and honors a session denial without changing routing', async () => {
+      const guides = 'Loading this skill does not opt';
+      for (const effect of ['allow', 'deny']) {
+        const session = await server.createSession({
+          title: `TokenWise skill permission ${effect}`,
+          model: initialModel,
+          permissions: [{ action: 'skill', resource: skillID, effect }],
+        });
+        const start = mock.modelRequests().length;
+        const quotaStart = mock.tool.requests.length;
+        let called = false;
+        mock.setResponder(record => {
+          if (record.kind !== 'primary' || called) return null;
+          called = true;
+          assert(record.tools.includes('skill'), 'the model must receive the native skill tool');
+          return sseToolCall([{ id: `skill-${effect}`, name: 'skill', arguments: JSON.stringify({ id: skillID }) }], record);
+        });
+        try {
+          const text = 'Why did TokenWise choose Flash?';
+          const response = await server.prompt(session.id, effect === 'deny' ? `tokenwise: ${text}` : text);
+          assertEqual(response.status, 200, `skill prompt failed: ${response.text}`);
+          await server.wait(session.id);
+          const requests = mock.modelRequests().slice(start).filter(request => request.kind === 'primary');
+          assertEqual(requests.length, 2, 'the model must see a skill result in a follow-up request');
+          const toolResult = collectStrings(requests[1].messages.filter(message => message.role === 'tool')).join('\n');
+          if (effect === 'allow') {
+            assert(toolResult.includes(guides), 'the native tool must actually load the bundled body');
+            assertEqual(mock.tool.requests.length, quotaStart, 'loading in an ordinary session must not opt in');
+            for (const request of requests) assertRequestMatchesModel(request, initialModel, 'ordinary skill invocation');
+          } else {
+            assert(!toolResult.includes(guides), 'permission denial must withhold the skill body');
+            assert(/denied|blocked|permission|rejected/i.test(toolResult), `expected a permission rejection: ${toolResult}`);
+            const routed = (await server.sessionInfo(session.id)).model;
+            for (const request of requests) assertRequestMatchesModel(request, routed, 'routed skill denial');
+            const decision = await createRouter({ stateDir: tw.stateDir }).explain(session.id);
+            assertEqual(decision?.status, 'route',
+              'denying the skill must not stop routing an opted-in prompt');
+          }
+        } finally {
+          mock.setResponder(null);
+        }
+      }
     });
 
     await test('OpenChamber lead and managed operator child keep their native role and default effort', async () => {

@@ -38,6 +38,11 @@ function managedToken(raw) {
   return raw;
 }
 
+export function hasManagedConnection(env = process.env) {
+  return managedEndpoint(env.OPENCHAMBER_AGENT_TOOL_URL) !== null
+    && managedToken(env.OPENCHAMBER_AGENT_TOOL_TOKEN) !== null;
+}
+
 function requestedProviders(only) {
   if (only === undefined) return undefined;
   if (!Array.isArray(only) || only.some(id => typeof id !== 'string' || id.length === 0 || /[\s\u0000-\u001f\u007f]/.test(id))) {

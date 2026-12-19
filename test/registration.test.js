@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import {
   chmod,
@@ -18,6 +18,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { pluginStatus, registerPlugin, unregisterPlugin } from '../src/registration.js';
+import { skillAssetPath, startDiscoveryServer, tokenwiseSkills, waitFor } from '../e2e/discovery.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MARKER_NAME = '.tokenwise-registration.json';
@@ -49,6 +50,9 @@ async function makeFixturePackage(root, { version = '0.1.0', helper = 'fixture-v
   if (extra) await writeFile(path.join(packageDir, 'src', 'extra.js'), 'export const extra = true;\n');
   await writeFile(path.join(packageDir, 'bin', 'tokenwise.js'), '#!/usr/bin/env node\nconsole.log("fixture bin");\n');
   await chmod(path.join(packageDir, 'bin', 'tokenwise.js'), 0o755);
+  const skillFile = path.join(packageDir, skillAssetPath);
+  await mkdir(path.dirname(skillFile), { recursive: true });
+  await writeFile(skillFile, '---\nname: tokenwise-routing\ndescription: "Synthetic skill"\n---\nSynthetic skill body.\n');
   return packageDir;
 }
 
@@ -82,7 +86,7 @@ function isolatedEnv(root, configHome, extra = {}) {
 }
 
 function opencodeVersion(root, configHome) {
-  const child = spawnSync('opencode', ['--version'], {
+  const child = spawnSync(process.env.OPENCODE_BIN || 'opencode', ['--version'], {
     encoding: 'utf8',
     timeout: 15_000,
     cwd: root,
@@ -90,97 +94,6 @@ function opencodeVersion(root, configHome) {
   });
   if (child.error || child.status !== 0) return undefined;
   return (child.stdout || '').trim().split(/\s+/).pop()?.replace(/^v/, '');
-}
-
-async function sleep(ms) {
-  await new Promise(resolve => setTimeout(resolve, ms));
-}
-
-async function waitFor(predicate, { timeoutMs = 15_000, intervalMs = 100, message = 'condition' } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  let lastError;
-  while (Date.now() < deadline) {
-    try {
-      const value = await predicate();
-      if (value) return value;
-    } catch (error) {
-      lastError = error;
-    }
-    await sleep(intervalMs);
-  }
-  throw new Error(`Timed out waiting for ${message}${lastError ? `: ${lastError.message}` : ''}`);
-}
-
-async function stopServer(child) {
-  if (!child || child.exitCode !== null) return;
-  const signal = sig => {
-    try {
-      if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, sig);
-      else child.kill(sig);
-    } catch {
-      // Already gone.
-    }
-  };
-  await new Promise(resolve => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve();
-    };
-    child.once('exit', finish);
-    signal('SIGTERM');
-    const timer = setTimeout(() => {
-      if (child.exitCode === null) signal('SIGKILL');
-      setTimeout(finish, 500);
-    }, 5_000);
-  });
-}
-
-async function startOpencodeServe({ root, configHome, project, extraEnv = {} }) {
-  const env = isolatedEnv(root, configHome, extraEnv);
-  await mkdir(path.join(env.HOME, 'tmp'), { recursive: true });
-  const child = spawn('opencode', ['serve', '--hostname', '127.0.0.1', '--port', '0'], {
-    cwd: project,
-    env,
-    detached: process.platform !== 'win32',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let output = '';
-  child.stdout.on('data', chunk => { output += chunk.toString(); });
-  child.stderr.on('data', chunk => { output += chunk.toString(); });
-  try {
-    await waitFor(
-      () => {
-        if (child.exitCode !== null) throw new Error(`OpenCode exited with ${child.exitCode}: ${output.slice(-1_000)}`);
-        return /server password \S+/.test(output) && /server listening on http:\/\/\S+/.test(output);
-      },
-      { timeoutMs: 20_000, message: 'OpenCode sandbox server readiness' },
-    );
-  } catch (error) {
-    await stopServer(child);
-    throw error;
-  }
-  const password = /server password (\S+)/.exec(output)[1];
-  const baseUrl = /server listening on (http:\/\/\S+)/.exec(output)[1];
-  const headers = {
-    authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
-    'content-type': 'application/json',
-  };
-  return {
-    env,
-    child,
-    async agents() {
-      const response = await fetch(`${baseUrl}/api/agent`, { headers, signal: AbortSignal.timeout(10_000) });
-      assert.equal(response.status, 200, `GET /api/agent failed: ${response.status}`);
-      const body = await response.json();
-      return body.data || [];
-    },
-    async stop() {
-      await stopServer(child);
-    },
-  };
 }
 
 test('registerPlugin validates arguments and package shape with sanitized actionable errors', async () => {
@@ -235,7 +148,7 @@ test('registerPlugin installs a self-contained copy, is idempotent, and updates 
 
     const first = await registerPlugin({ configHome, packageDir: fixture });
     assert.deepEqual(first, { path: target, changed: true });
-    for (const relativePath of ['package.json', 'src/plugin.js', 'src/helper.js', 'bin/tokenwise.js', MARKER_NAME]) {
+    for (const relativePath of ['package.json', 'src/plugin.js', 'src/helper.js', 'bin/tokenwise.js', skillAssetPath, MARKER_NAME]) {
       assert(existsSync(path.join(target, relativePath)), `missing installed file ${relativePath}`);
     }
     const marker = await readMarker(configHome);
@@ -245,7 +158,7 @@ test('registerPlugin installs a self-contained copy, is idempotent, and updates 
     assert.equal(marker.plugin.name, '@cdemi/tokenwise');
     assert.equal(marker.plugin.version, '0.1.0');
     assert(marker.files['src/plugin.js']);
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: true });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: true, skillBundle: 'verified' });
 
     const markerBefore = await stat(path.join(target, MARKER_NAME));
     const second = await registerPlugin({ configHome, packageDir: fixture });
@@ -265,7 +178,7 @@ test('registerPlugin installs a self-contained copy, is idempotent, and updates 
     assert.equal((await readMarker(configHome)).plugin.version, '0.2.0');
     assert.match(await readFile(path.join(target, 'src', 'helper.js'), 'utf8'), /fixture-v2/);
     assert(existsSync(path.join(target, 'src', 'extra.js')));
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: true });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: true, skillBundle: 'verified' });
 
     await rm(path.join(fixture, 'src', 'extra.js'));
     const updatedAgain = await registerPlugin({ configHome, packageDir: fixture });
@@ -296,7 +209,7 @@ test('registration accepts only the current @cdemi/tokenwise marker', async () =
     marker.plugin.name = 'tokenwise';
     await writeFile(path.join(target, MARKER_NAME), `${JSON.stringify(marker, null, 2)}\n`);
 
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false, skillBundle: 'unavailable' });
     await assert.rejects(
       registerPlugin({ configHome, packageDir: fixture }),
       error => error.code === 'path_conflict',
@@ -324,7 +237,7 @@ test('registration never clobbers competing paths and unregisters only its own e
       error => error.code === 'path_conflict',
     );
     assert.equal(await readFile(path.join(target, 'competing.js'), 'utf8'), 'export default { id: "competing" };\n');
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false, skillBundle: 'unavailable' });
 
     await rm(target, { recursive: true, force: true });
     const competing = path.join(root, 'competing-real');
@@ -336,13 +249,13 @@ test('registration never clobbers competing paths and unregisters only its own e
     await assert.rejects(unregisterPlugin({ configHome }), error => error.code === 'path_conflict');
     assert((await lstat(target)).isSymbolicLink());
     assert.equal(await readFile(path.join(competing, 'competing.js'), 'utf8'), 'keep\n');
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false, skillBundle: 'unavailable' });
     await rm(target);
 
     await registerPlugin({ configHome, packageDir: fixture });
     const extraPath = path.join(target, 'unexpected.txt');
     await writeFile(extraPath, 'keep me\n');
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false, skillBundle: 'verified' });
     await assert.rejects(registerPlugin({ configHome, packageDir: fixture }), error => error.code === 'path_conflict');
     await assert.rejects(unregisterPlugin({ configHome }), error => error.code === 'path_conflict');
     assert.equal(await readFile(extraPath, 'utf8'), 'keep me\n');
@@ -352,7 +265,7 @@ test('registration never clobbers competing paths and unregisters only its own e
     assert.deepEqual(removed, { path: target, changed: true });
     assert(!existsSync(target));
     assert.deepEqual(await unregisterPlugin({ configHome }), { path: target, changed: false });
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false, skillBundle: 'unavailable' });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -365,6 +278,7 @@ test('pluginStatus is read-only and detects tampered or incomplete managed regis
     assert.deepEqual(await pluginStatus({ configHome }), {
       path: registrationPath(configHome),
       installed: false,
+      skillBundle: 'unavailable',
     });
     assert(!existsSync(configHome), 'pluginStatus must not create config directories');
 
@@ -373,20 +287,20 @@ test('pluginStatus is read-only and detects tampered or incomplete managed regis
     const target = registrationPath(configHome);
     const before = await readFile(path.join(target, 'src', 'plugin.js'), 'utf8');
     const beforeStat = await stat(path.join(target, 'src', 'plugin.js'));
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: true });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: true, skillBundle: 'verified' });
     const afterStat = await stat(path.join(target, 'src', 'plugin.js'));
     assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs);
     assert.equal(await readFile(path.join(target, 'src', 'plugin.js'), 'utf8'), before);
 
     await writeFile(path.join(target, 'src', 'plugin.js'), 'tampered\n');
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false, skillBundle: 'verified' });
     assert.equal(await readFile(path.join(target, 'src', 'plugin.js'), 'utf8'), 'tampered\n');
     const repaired = await registerPlugin({ configHome, packageDir: fixture });
     assert.deepEqual(repaired, { path: target, changed: true });
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: true });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: true, skillBundle: 'verified' });
 
     await writeFile(path.join(target, MARKER_NAME), '{broken');
-    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: target, installed: false, skillBundle: 'unavailable' });
     await assert.rejects(unregisterPlugin({ configHome }), error => error.code === 'path_conflict');
     assert(existsSync(path.join(target, 'src', 'plugin.js')));
 
@@ -394,6 +308,46 @@ test('pluginStatus is read-only and detects tampered or incomplete managed regis
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('registration validates the required skill before staging and repairs a legacy or damaged bundle', async t => {
+  const root = await makeTempRoot('tokenwise-registration-skill-');
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configHome = path.join(root, 'config');
+  const packageDir = await makeFixturePackage(root);
+  const args = { configHome, packageDir };
+  const skillFile = path.join(packageDir, skillAssetPath);
+  const valid = await readFile(skillFile, 'utf8');
+
+  await rm(skillFile);
+  await assert.rejects(registerPlugin(args), { code: 'invalid_package', message: /missing .*SKILL\.md/ });
+  await writeFile(skillFile, valid.replace('name: tokenwise-routing', 'name: wrong'));
+  await assert.rejects(registerPlugin(args), { code: 'invalid_package', message: /invalid skill metadata/ });
+  await writeFile(skillFile, valid.replace('Synthetic skill body.', ''));
+  await assert.rejects(registerPlugin(args), { code: 'invalid_package', message: /empty body/ });
+  assert(!existsSync(configHome), 'invalid package must never stage a registration');
+
+  await writeFile(skillFile, valid);
+  const { path: target } = await registerPlugin(args);
+  const installedFile = path.join(target, skillAssetPath);
+  await rm(installedFile);
+  assert.equal((await pluginStatus(args)).skillBundle, 'missing');
+  assert.equal((await registerPlugin(args)).changed, true);
+  await writeFile(installedFile, `${valid}\nEdited outside the installer.\n`);
+  assert.equal((await pluginStatus(args)).skillBundle, 'invalid');
+  assert.equal((await registerPlugin(args)).changed, true);
+  assert.equal(await readFile(installedFile, 'utf8'), valid);
+
+  const marker = await readMarker(configHome);
+  delete marker.files['src/skills/tokenwise-routing/SKILL.md'];
+  await rm(path.join(target, 'src', 'skills'), { recursive: true });
+  await writeFile(path.join(target, MARKER_NAME), JSON.stringify(marker));
+  assert.deepEqual(await pluginStatus(args), { path: target, installed: true, skillBundle: 'legacy' });
+  assert.equal((await registerPlugin(args)).changed, true);
+  assert.equal((await pluginStatus(args)).skillBundle, 'verified');
+  assert.equal((await registerPlugin(args)).changed, false);
+  assert.equal((await unregisterPlugin(args)).changed, true);
+  assert(!existsSync(installedFile));
 });
 
 test('OpenCode discovers the registered copy in an OpenChamber managed-config sandbox without model calls', async t => {
@@ -407,6 +361,8 @@ test('OpenCode discovers the registered copy in an OpenChamber managed-config sa
     await mkdir(path.join(home, 'tmp'), { recursive: true });
     const version = opencodeVersion(root, configHome);
     if (!/^(?:2\.5\.1|2\.6\.\d+)$/.test(version)) {
+      assert.notEqual(process.env.TOKENWISE_REQUIRE_OPENCODE_DISCOVERY, '1',
+        `OpenCode discovery was required but no supported binary was found (got ${version ?? 'none'})`);
       t.skip(`OpenCode 2.5.1 or 2.6.x is required for sandbox discovery (found ${version ?? 'none'})`);
       return;
     }
@@ -420,7 +376,7 @@ test('OpenCode discovers the registered copy in an OpenChamber managed-config sa
 
     const registered = await registerPlugin({ configHome, packageDir: REPO_ROOT });
     assert.equal(registered.changed, true);
-    assert.deepEqual(await pluginStatus({ configHome }), { path: registered.path, installed: true });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: registered.path, installed: true, skillBundle: 'verified' });
 
     const managedConfigPath = path.join(managedDir, 'opencode.managed.json');
     await writeFile(managedConfigPath, `${JSON.stringify({
@@ -454,24 +410,26 @@ test('OpenCode discovers the registered copy in an OpenChamber managed-config sa
       '',
     ].join('\n'));
 
-    server = await startOpencodeServe({
-      root,
-      configHome,
+    server = await startDiscoveryServer({
       project,
-      extraEnv: {
+      env: isolatedEnv(root, configHome, {
         OPENCODE_CONFIG: managedConfigPath,
         OPENCHAMBER_AGENT_TOOL_TOKEN: 'sandbox-dummy-agent-token',
         OPENCHAMBER_AGENT_TOOL_URL: 'http://127.0.0.1:1/api/openchamber/agent-tool',
         TOKENWISE_TEST_PROBE_LOG: envProbeLog,
-      },
+      }),
     });
     const tokenwise = await waitFor(async () => {
-      const agents = await server.agents();
+      const agents = await server.list('agent');
       return agents.find(agent => agent.id === 'tokenwise' || agent.name === 'tokenwise');
     }, { message: 'tokenwise agent in managed-config OpenCode' });
     assert.equal(tokenwise.mode, 'primary');
     assert.equal(tokenwise.hidden, false);
     assert.match(tokenwise.description, /TokenWise/);
+    const skills = tokenwiseSkills(await server.list('skill'));
+    assert.equal(skills.length, 1);
+    assert.equal(skills[0].path, 'skill://tokenwise-routing/SKILL.md');
+    assert.match(skills[0].content, /^# Operate TokenWise in OpenChamber/);
 
     const probe = await waitFor(async () => {
       try {
@@ -487,7 +445,7 @@ test('OpenCode discovers the registered copy in an OpenChamber managed-config sa
 
     const unregistered = await unregisterPlugin({ configHome });
     assert.deepEqual(unregistered, { path: registered.path, changed: true });
-    assert.deepEqual(await pluginStatus({ configHome }), { path: registered.path, installed: false });
+    assert.deepEqual(await pluginStatus({ configHome }), { path: registered.path, installed: false, skillBundle: 'unavailable' });
     assert(existsSync(envProbeDir), 'unregister must not remove unrelated plugin directories');
   } finally {
     await server?.stop().catch(() => {});

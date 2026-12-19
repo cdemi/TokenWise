@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmod, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
+import { parseRoutingSkill, SKILL_ASSET } from './skill.js';
 
 const PLUGIN_DIRECTORY_NAME = 'tokenwise';
 const MARKER_FILE_NAME = '.tokenwise-registration.json';
@@ -248,6 +249,14 @@ async function readPackageSnapshot(packageDir) {
     }
   }
 
+  const skill = files.get(SKILL_ASSET);
+  if (!skill) fail('invalid_package', `TokenWise package is missing ${SKILL_ASSET}.`);
+  try {
+    parseRoutingSkill(skill.data.toString('utf8'));
+  } catch {
+    fail('invalid_package', `TokenWise package has invalid skill metadata or an empty body at ${SKILL_ASSET}.`);
+  }
+
   const markerFiles = {};
   for (const key of [...files.keys()].sort()) markerFiles[key] = files.get(key).sha256;
   return {
@@ -451,13 +460,29 @@ export async function pluginStatus({ configHome } = {}) {
   } catch (error) {
     throw ioFailure('inspect', target, error);
   }
-  if (!info) return { path: target, installed: false };
-  if (info.isSymbolicLink() || !info.isDirectory()) return { path: target, installed: false };
+  const unavailable = { path: target, installed: false, skillBundle: 'unavailable' };
+  if (!info?.isDirectory() || info.isSymbolicLink()) return unavailable;
   const marker = await readOwnedMarker(target);
-  if (!marker) return { path: target, installed: false };
+  if (!marker) return unavailable;
   const entries = await scanTree(target);
   const installed = await treeMatchesExactRegistration(entries, marker);
-  return { path: target, installed };
+  if (!Object.hasOwn(marker.files, SKILL_ASSET)) {
+    return { path: target, installed, skillBundle: installed ? 'legacy' : 'unavailable' };
+  }
+  const skillFile = entries.find(entry => entry.rel === SKILL_ASSET);
+  if (!skillFile) return { path: target, installed: false, skillBundle: 'missing' };
+  if (skillFile.type === 'file') {
+    try {
+      const buffer = await readFile(skillFile.absolute);
+      if (hashBuffer(buffer) === marker.files[SKILL_ASSET]) {
+        parseRoutingSkill(buffer.toString('utf8'));
+        return { path: target, installed, skillBundle: 'verified' };
+      }
+    } catch {
+      // The bundle cannot be verified, even if the rest of the tree is intact.
+    }
+  }
+  return { path: target, installed: false, skillBundle: 'invalid' };
 }
 
 export async function registerPlugin({ configHome, packageDir } = {}) {

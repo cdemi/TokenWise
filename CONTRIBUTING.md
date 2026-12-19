@@ -5,7 +5,7 @@
 Run development commands from a source checkout at the repository root with Node.js 22+. Use the latest patch of the Node line you are testing. In this workspace, install and run OpenCode only inside disposable Docker containers. This includes `npm test`, which can start OpenCode for registration discovery.
 
 - Inside Docker, `npm test` runs the offline unit and CLI suite and checks plugin discovery when a supported OpenCode is on `PATH`. The live endpoint smoke test is opt-in and excluded from isolated validation.
-- `node e2e/setup.js` runs the installer, doctor, CLI routing and uninstall in temporary user directories, both with a mock Agent usage tool and without an injected connection.
+- `node e2e/setup.js` requires a supported OpenCode binary (`OPENCODE_BIN` or `opencode` on `PATH`). It checks installer, doctor, CLI routing, and uninstall in temporary user directories, and queries `GET /api/skill` through a private OpenCode server after packed install, upgrade, collision, and uninstall.
 - `node e2e/opencode.js` requires OpenCode 2.5.1 or 2.6.x on `PATH` (or set `OPENCODE_BIN` to a specific binary). It runs the plugin with a simulated OpenChamber connection, synthetic quota, and local mock models. If `@openchamber/web` is installed in the test environment (`openchamber` on `PATH` or `OPENCHAMBER_WEB_ROOT` pointing to the package root), the suite also checks its installed `usage.read` action with fabricated data.
 
 ## Offline demo
@@ -18,7 +18,7 @@ printf '{"prompt":"Summarize the release notes"}\n' | node bin/tokenwise.js rout
 
 ## Local checks
 
-Run `npm test`, `node e2e/setup.js`, and `node e2e/opencode.js` serially in disposable Docker with a read-only checkout, `--cpus=2 --memory=4g --pids-limit=512`, isolated HOME/XDG directories, and loopback-only networking after installation. Use `nice -n 19 ionice -c3 timeout 900` for heavy checks; stop if a check hangs or the one-minute load exceeds 8. Test the 2.5.1 compatibility baseline and the version in [the CI manifest](.github/ci/package.json), on Node 22 and the current LTS. Also run `git diff --check` and `npm pack --dry-run`.
+Run `npm test`, `node e2e/setup.js`, and `node e2e/opencode.js` serially in disposable Docker with a read-only checkout, `--cpus=2 --memory=4g --pids-limit=512`, isolated HOME/XDG directories, and loopback-only networking after installation. Use `nice -n 19 ionice -c3 timeout 900` for heavy checks; stop if a check hangs or the one-minute load exceeds 8. Test the 2.5.1 compatibility baseline and the version in [the CI manifest](.github/ci/package.json), on Node 22 and the current LTS. Set `TOKENWISE_REQUIRE_OPENCODE_DISCOVERY=1` to make `npm test` fail if its sandbox discovery cannot run. Also run `git diff --check` and `npm pack --dry-run`.
 
 Do not commit credentials, local config, or state. OpenChamber supplies the agent usage tool connection; enable it under OpenChamber Settings → General → Usage limits (the agent usage tool). Never copy it into a fixture. `examples/tokenwise.config.json` is a synthetic sample only.
 

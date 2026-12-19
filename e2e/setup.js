@@ -6,9 +6,12 @@
  *
  * The harness copies the package to a temporary "downloaded repository" and
  * runs the real CLI with isolated HOME/XDG directories and a fake usage tool.
+ * The skill lifecycle also installs tarballs and checks the OpenCode skill API.
  */
 import assert from 'node:assert/strict';
 import { AGENT_TOOL_PATH, FAKE_AGENT_TOOL_TOKEN, startAgentTool } from './openchamber.js';
+import { skillAssetPath, skillID, startDiscoveryServer, tokenwiseSkills, waitFor } from './discovery.js';
+import { parseRoutingSkill } from '../src/skill.js';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -326,6 +329,38 @@ async function runCli(layout, args, options = {}) {
   });
 }
 
+async function installPacked(layout, source, label) {
+  const distribution = path.join(layout.base, label);
+  const installation = path.join(distribution, 'installation');
+  await mkdir(distribution, { recursive: true });
+  try {
+    const pack = assertCli(await runProcess('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', distribution],
+      { cwd: source, env: layout.env }), 0, 'npm pack');
+    const [archive] = JSON.parse(pack.stdout);
+    assert(archive.files.some(({ path: filename }) => filename === 'src/skills/tokenwise-routing/SKILL.md'));
+    assertCli(await runProcess('npm', [
+      'install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', '--no-package-lock', '--prefix', installation,
+      path.join(distribution, archive.filename),
+    ], { cwd: layout.projectDir, env: layout.env }), 0, 'npm install local tarball');
+    const repoDir = path.join(installation, 'node_modules', '@cdemi', 'tokenwise');
+    const result = await runCli({ ...layout, repoDir }, ['install', '--providers', 'openai', '--yes', '--no-enrichment', '--json']);
+    return JSON.parse(assertCli(result, 0, label).stdout);
+  } finally {
+    await rm(distribution, { recursive: true, force: true });
+  }
+}
+
+async function discoverSkills(layout, env) {
+  const server = await startDiscoveryServer({ project: layout.projectDir, env });
+  try {
+    // Cold catalog reads can answer before the location activates its plugins.
+    await waitFor(async () => (await server.list('plugin')).length > 0, { message: 'location plugin activation' });
+    return tokenwiseSkills(await server.list('skill'));
+  } finally {
+    await server.stop();
+  }
+}
+
 function usageData() {
   const quotaWindow = (now, remainingPercent, windowSeconds, resetInMs) => ({
     usedPercent: 100 - remainingPercent,
@@ -425,7 +460,7 @@ async function assertTokenwisePluginRegistered(layout) {
   const target = layout.pluginTarget;
   assert(existsSync(target), `TokenWise user-level plugin registration missing at ${target}`);
   assert((await stat(target)).isDirectory(), `${target} must be a directory`);
-  for (const relative of ['package.json', 'src/plugin.js', 'bin/tokenwise.js', '.tokenwise-registration.json']) {
+  for (const relative of ['package.json', 'src/plugin.js', 'bin/tokenwise.js', skillAssetPath, '.tokenwise-registration.json']) {
     assert(existsSync(path.join(target, relative)), `registered plugin copy is missing ${relative}`);
   }
   assert.deepEqual(await readFile(path.join(target, 'package.json')),
@@ -439,6 +474,8 @@ async function assertTokenwisePluginRegistered(layout) {
   assert.equal(marker.kind, 'tokenwise-opencode-plugin-registration', 'registration marker kind must be managed TokenWise');
   assert.equal(marker.plugin?.id, 'tokenwise', 'registration marker must identify the TokenWise plugin');
   assert.equal(marker.plugin?.name, '@cdemi/tokenwise', 'registration marker must identify the TokenWise package');
+  assert.equal(marker.files['src/skills/tokenwise-routing/SKILL.md'],
+    createHash('sha256').update(await readFile(path.join(target, skillAssetPath))).digest('hex'));
 
   // Registration must be additive: the user's OpenCode config, its other
   // plugins/settings, and unrelated files in the plugins root stay unchanged.
@@ -660,6 +697,7 @@ async function main() {
       const result = assertCli(await runCli(main, ['doctor']), 0, 'doctor');
       const output = `${result.stdout}\n${result.stderr}`;
       assert.match(output, /\[ok\][^\n]*plugin registration/i, `doctor output missing plugin registration check:\n${short(output)}`);
+      assert.match(output, /\[ok\] skill bundle: .*Runtime visibility is not checked/);
       assert.match(output, /\[ok\][^\n]*config/i, `doctor output missing config check:\n${short(output)}`);
       assert.match(output, /\[ok\][^\n]*quota source/i, `doctor output missing quota source check:\n${short(output)}`);
       assert.match(output, /\[ok\][^\n]*openai[^\n]*fresh quota/i, `doctor output missing OpenAI quota check:\n${short(output)}`);
@@ -843,6 +881,86 @@ async function main() {
       assertRoutedOutput(replay, SUPPORTED_SUBSCRIPTIONS, 'offline replay');
       const env = { ...managed.env, ...mock.env };
       assertCli(await runCli(managed, ['doctor'], { env }), 0, 'verification in OpenChamber');
+    });
+
+    await test('GET /api/skill discovers the packed skill, refreshes on upgrade and removes it on uninstall', async () => {
+      const layout = await createLayout({ name: 'packed', repoDir });
+      const env = { ...layout.env, ...mock.env };
+      const managedConfig = path.join(layout.base, 'opencode.managed.json');
+      await writeJson(managedConfig, { skills: [], plugins: ['-opencode.browser', '-opencode.tool.codemode-agents'] });
+      env.OPENCODE_CONFIG = managedConfig;
+      const first = await installPacked(layout, REPO_ROOT, 'install packed TokenWise');
+      assert.equal(first.status, 'installed');
+      const source = await readFile(path.join(REPO_ROOT, skillAssetPath), 'utf8');
+      const expected = parseRoutingSkill(source);
+      assert.deepEqual(await discoverSkills(layout, layout.env), [], 'plain OpenCode must not advertise the skill');
+      assert.deepEqual(await discoverSkills(layout, env), [expected]);
+      assert.equal((await installPacked(layout, REPO_ROOT, 'reinstall the identical archive')).status, 'unchanged');
+
+      disabled = true;
+      const before = mock.requests.length;
+      try {
+        assert.deepEqual(await discoverSkills(layout, env), [expected], 'disabled quota must not hide setup guidance');
+        assert.equal(mock.requests.length, before, 'discovery must not query quota');
+      } finally {
+        disabled = false;
+      }
+
+      const upgradeSource = path.join(layout.base, 'upgrade-source');
+      await copyDownloadedRepo(upgradeSource);
+      const manifestPath = path.join(upgradeSource, 'package.json');
+      const manifest = await readJson(manifestPath);
+      await writeJson(manifestPath, { ...manifest, version: '0.0.0-skill-upgrade-e2e' });
+      const updatedSource = `${source}\nSynthetic upgrade marker.\n`;
+      await writeFile(path.join(upgradeSource, skillAssetPath), updatedSource);
+      const update = await installPacked(layout, upgradeSource, 'upgrade packed TokenWise');
+      await rm(upgradeSource, { recursive: true });
+      assert.equal(update.registration.changed, true);
+      assert.equal((await readJson(path.join(layout.pluginTarget, 'package.json'))).version, '0.0.0-skill-upgrade-e2e');
+      assert.deepEqual(await discoverSkills(layout, env), [parseRoutingSkill(updatedSource)]);
+
+      const installedAsset = path.join(layout.pluginTarget, skillAssetPath);
+      for (const [status, damage] of [
+        ['missing', () => rm(installedAsset)],
+        ['invalid', () => writeFile(installedAsset, `${updatedSource}\nUnexpected local edit.\n`)],
+      ]) {
+        await damage();
+        const check = assertCli(await runCli(layout, ['doctor', '--json']), 2, `doctor ${status} skill`);
+        assert.match(JSON.parse(check.stdout).checks.find(item => item.name === 'skill bundle')?.detail, new RegExp(status));
+        assert.equal((await installPacked(layout, REPO_ROOT, `repair ${status} skill`)).registration.changed, true);
+      }
+
+      assertCli(await runCli(layout, ['uninstall']), 0, 'uninstall packed TokenWise');
+      assert.deepEqual(await discoverSkills(layout, env), []);
+    });
+
+    await test('GET /api/skill preserves individual user and project collisions across uninstall', async () => {
+      const layout = await createLayout({ name: 'skill-collisions', repoDir });
+      const env = { ...layout.env, ...mock.env };
+      const targets = [
+        path.join(layout.xdgConfig, 'opencode', 'skills', skillID, 'SKILL.md'),
+        path.join(layout.projectDir, '.opencode', 'skills', skillID, 'SKILL.md'),
+      ];
+      for (const [index, target] of targets.entries()) {
+        await mkdir(path.dirname(target), { recursive: true });
+        const description = index === 0 ? 'Independent user skill' : 'Independent project skill';
+        const content = `${description} body.`;
+        const fullText = `---\nname: ${skillID}\ndescription: "${description}"\n---\n${content}\n`;
+        await writeFile(target, fullText);
+        assertCli(await runCli(layout, ['install', '--providers', 'openai', '--yes', '--no-enrichment']), 0, 'install with collision');
+        const assertCollision = async () => {
+          const found = await discoverSkills(layout, env);
+          assert.equal(found.length, 1);
+          assert.equal(found[0].path, target);
+          assert.equal(found[0].description, description);
+          assert.equal(found[0].content.trim(), content);
+          assert.equal(await readFile(target, 'utf8'), fullText);
+        };
+        await assertCollision();
+        assertCli(await runCli(layout, ['uninstall']), 0, 'uninstall with collision');
+        await assertCollision();
+        await rm(target);
+      }
     });
   } finally {
     if (activeMock) await activeMock.close().catch(() => {});

@@ -218,7 +218,9 @@ async function callRegistration(action, args, deps) {
   try {
     const result = await method(args);
     const path = typeof result?.path === 'string' ? result.path : undefined;
-    return action === 'pluginStatus' ? { path, installed: result?.installed === true } : { path, changed: result?.changed === true };
+    return action === 'pluginStatus'
+      ? { path, installed: result?.installed === true, skillBundle: result?.skillBundle }
+      : { path, changed: result?.changed === true };
   } catch (error) {
     const reason = typeof error?.message === 'string' && error.message.trim() ? error.message.trim() : 'unknown error';
     const what = { registerPlugin: 'registration', unregisterPlugin: 'removal', pluginStatus: 'status check' }[action];
@@ -387,7 +389,8 @@ export async function doctor(options = {}, deps = {}) {
         status: ready ? 'ready' : failed ? 'not-ready' : 'pending',
         checks,
         verified,
-        unverified: ['registration', 'quota', 'model catalog', 'provider permissions', 'per-model limits'].filter(item => !verified.includes(item)),
+        unverified: ['registration', 'quota', 'model catalog', 'provider permissions', 'per-model limits', 'skill visibility']
+          .filter(item => !verified.includes(item)),
       },
       lines,
     };
@@ -402,9 +405,20 @@ export async function doctor(options = {}, deps = {}) {
     add(status.installed ? 'ok' : 'fail', 'plugin registration',
       status.installed ? `registered${status.path ? ` in ${status.path}` : ''}` : `TokenWise is not registered in OpenCode${status.path ? ` (${status.path})` : ''}.`,
       status.installed ? [] : [`Run \`${installCommand}\`.`]);
+    const updateHint = [`Run \`${installCommand}\` from the current package, then reload OpenChamber's managed instance.`];
+    if (status.skillBundle === 'verified') {
+      add('ok', 'skill bundle', 'tokenwise-routing matches the installed registration. Runtime visibility is not checked here.');
+    } else if (status.skillBundle === 'legacy') {
+      add('warn', 'skill bundle', 'This older registration does not bundle tokenwise-routing.', updateHint);
+    } else if (status.skillBundle === 'missing' || status.skillBundle === 'invalid') {
+      add('fail', 'skill bundle', `The registered tokenwise-routing asset is ${status.skillBundle}.`, updateHint);
+    } else {
+      add('warn', 'skill bundle', 'Bundle integrity could not be verified.', updateHint);
+    }
   } catch (error) {
     if (!(error instanceof SetupError)) throw error;
     add('fail', 'plugin registration', `cannot verify: ${error.message}`, [`Run \`${installCommand}\` or reinstall TokenWise.`]);
+    add('warn', 'skill bundle', 'Bundle integrity could not be verified.');
   }
 
   const configPath = configPathOf(env, home);

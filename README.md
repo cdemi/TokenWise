@@ -53,13 +53,15 @@ tokenwise: Explain how this project is organized
 
 The installer creates a private config, registers a self-contained copy at `$XDG_CONFIG_HOME/opencode/plugins/tokenwise` (default `~/.config/opencode/plugins/tokenwise`), and enables public pricing enrichment for new installs. Use `--no-enrichment` to opt out. It never edits `opencode.json`.
 
+The managed plugin automatically provides the `tokenwise-routing` help skill. In an ordinary OpenChamber session, ask “Why did TokenWise choose Flash?” or “Help me check my TokenWise setup.” Loading the skill does not opt the session into routing. An existing user or project skill with the same ID or name takes precedence.
+
 ### Check setup or automate it
 
 ```bash
 npx @cdemi/tokenwise doctor
 ```
 
-`doctor` checks registration and configuration without changing anything. It checks quota only when OpenChamber supplies the tool connection. A regular terminal still reports pending even after a successful prompt.
+`doctor` checks registration, skill bundle integrity, and configuration without changing anything. It checks quota only when OpenChamber supplies the tool connection. A regular terminal still reports pending even after a successful prompt. Bundle integrity does not confirm that the skill is visible in the running instance.
 
 | Command | Exit 0 | Exit 1 | Exit 2 | Exit 3 |
 | --- | --- | --- | --- | --- |
@@ -138,7 +140,7 @@ The defaults are good for most people — you normally never edit the file. `ins
 
 ## Updating and uninstalling
 
-Run `npx @cdemi/tokenwise@latest install` to refresh the registered plugin, then restart the managed instance. If you installed the CLI globally, update it first with `npm install -g @cdemi/tokenwise@latest`.
+Run `npx @cdemi/tokenwise@latest install` to refresh the registered plugin and its skill, then restart the managed instance. If you installed the CLI globally, update it first with `npm install -g @cdemi/tokenwise@latest` and rerun `tokenwise install`.
 
 Uninstall the plugin registration:
 
@@ -147,13 +149,14 @@ tokenwise uninstall
 # or: npx @cdemi/tokenwise uninstall
 ```
 
-This removes only the registered TokenWise plugin copy. To remove all TokenWise data too, delete `~/.config/tokenwise` and `~/.local/state/tokenwise` (respecting any XDG, `stateDir`, or `TOKENWISE_CONFIG` overrides). Restart OpenChamber's managed instance afterward.
+This removes the registered TokenWise plugin and its bundled skill. Independent skills, config, and state stay. To remove all TokenWise data too, delete `~/.config/tokenwise` and `~/.local/state/tokenwise` (respecting any XDG, `stateDir`, or `TOKENWISE_CONFIG` overrides). Restart OpenChamber's managed instance afterward.
 
 ## Troubleshooting
 
 - **“TokenWise needs OpenChamber” or quota access disabled:** enable the agent usage tool in **OpenChamber Settings → General → Usage limits (the agent usage tool)**, restart the managed instance, and retry in OpenChamber. If the connection is unavailable, opted-in prompts stop before dispatch.
-- **No eligible route:** check the subscription login, remaining quota, and reset time in OpenChamber. Run `tokenwise explain <sessionID>` to inspect the decision.
+- **No eligible route:** check the subscription login, remaining quota, and reset time in OpenChamber. Run `tokenwise explain <sessionID> --pretty` to inspect the decision. A prompt blocked before dispatch cannot load a skill; ask for help from an ordinary session.
 - **Plugin missing:** run `tokenwise doctor` under the account that runs OpenChamber. If you use `TOKENWISE_CONFIG`, the managed instance needs the same absolute path.
+- **Help skill missing or replaced:** check `doctor`'s `skill bundle` result, and reinstall and reload if it reports an older or damaged bundle. Discovery requires the managed OpenChamber connection, without a successful quota read. Check for an existing skill with the same ID or name and for skill permissions.
 - **Plugin registration path conflict:** install/uninstall refuses to replace a directory it does not own at `.../opencode/plugins/tokenwise`; move or remove that directory, then rerun.
 
 ## Limitations

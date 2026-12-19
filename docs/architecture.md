@@ -10,7 +10,8 @@ The repository's tests and demos do not touch live configuration. `install` writ
 | --- | --- |
 | `src/plugin.js` | Portable server plugin `{ id: 'tokenwise', setup(ctx) }`; reloads the user config at admission and dispatch and rebuilds the router when options change. |
 | `src/catalog.js` | Builds the trusted active catalog from OpenCode `model.list`/`provider.list` and non-secret `integration.list`/`get` metadata; never reads credential values. |
-| `src/hooks.js` | Session admission, `switchModel` confirmation, request gates, one-time guarded retry failover, native subagent delegation, observations, title suppression, agent registration, and durable session opt-in. |
+| `src/hooks.js` | Session admission, `switchModel` confirmation, request gates, one-time guarded retry failover, native subagent delegation, observations, title suppression, agent and skill registration, and durable session opt-in. |
+| `src/skill.js` | Loads and validates the bundled `src/skills/tokenwise-routing/SKILL.md` and adds it to the managed OpenCode skill registry. |
 | `src/router.js` | Combines usage, optional enrichment, persisted history/observations, policy decision, sanitized explanations, and bounded fresh-usage reuse. |
 | `src/policy.js` | Eligibility, quota freshness/reserves/burn pressure, capability/variant checks, rejection reasons, and ranking. |
 | `src/scoring.js` | Task inference (including final review) and weighted scoring from quality, reliability, latency, quota, economy, and effort fit. |
@@ -21,7 +22,7 @@ The repository's tests and demos do not touch live configuration. `install` writ
 | `src/registration.js` | Self-contained plugin copy registration at `$XDG_CONFIG_HOME/opencode/plugins/tokenwise`, with sha256 ownership marker, idempotent updates, and refusal to overwrite competing or unexpected trees. |
 | `src/managed.js` | Managed OpenChamber usage reader through the host-injected loopback `/api/openchamber/agent-tool` endpoint and token (`openchamber_usage` / `usage.read`). |
 | `bin/tokenwise.js` | Setup (`install`, `doctor`, `uninstall`), dry-run routing, explanation, and explicit feedback CLI. |
-| `e2e/` | Installed OpenCode 2.5.1 and 2.6.x host checks, an optional installed OpenChamber quota contract check, and isolated setup acceptance (`e2e/setup.js`). |
+| `e2e/` | Installed OpenCode 2.5.1 and 2.6.x host checks, packed skill discovery and lifecycle (`e2e/setup.js`), and an optional installed OpenChamber quota contract check. |
 | `test/` | Offline unit, CLI, hook, catalog, usage, setup, registration, managed, and intelligence tests. |
 
 ## Request lifecycle
@@ -64,6 +65,14 @@ Fetches are fixed HTTPS GETs with 5-second timeouts, bounded response bodies, re
 | Pool/round/workflow protection | TokenWise skips `poolId`, `roundId`, and `workflow-agent` sessions, matching OpenChamber's own limit failover refusal for pool/round sessions. Owner-managed assignments remain untouched. |
 | Agent usage tool | OpenChamber injects `OPENCHAMBER_AGENT_TOOL_URL` and `OPENCHAMBER_AGENT_TOOL_TOKEN` into the managed runtime. TokenWise validates the endpoint, rejects redirects, and sends a bearer-authenticated `usage.read` POST, scoped to `providerId` for a single-provider check. The connection is never written to config or state. |
 | Quota watches alert only | OpenChamber `watch.start` `mode: "quota"` polls a provider/window and wakes on a downward threshold crossing or confirmed reset. It never switches models; only a new TokenWise prompt routes. |
+
+## Bundled help skill
+
+The package and installer carry one copy of `src/skills/tokenwise-routing/SKILL.md`. Registration validates its fixed metadata and body before staging and records its hash in the existing marker. `doctor` distinguishes a verified bundle, an older registration without it, and missing or invalid assets. It does not check what the running host displays.
+
+In the managed runtime, `ctx.skill.transform` registers `tokenwise-routing` under `skill://tokenwise-routing/SKILL.md`. The synchronous transform supplies the body without frontmatter and leaves an existing matching ID or name untouched on every replay. The plugin loads the asset once, requires the injected managed connection, and never needs to make a quota call to advertise the skill. OpenCode handles skill permissions; the plugin neither overrides them nor opts in a session when the skill loads.
+
+The registration is disposed alongside the agent transform and hooks. Skill failures leave routing hooks active. Reinstall from an updated package and reload the managed instance to refresh it; uninstall and reload removes it while preserving independently discovered skills.
 
 ## State, privacy, and configuration
 

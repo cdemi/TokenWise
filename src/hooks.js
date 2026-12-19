@@ -1,4 +1,5 @@
 import { safeReasons } from './router.js';
+import { registerRoutingSkill } from './skill.js';
 
 const AGENT = 'tokenwise';
 const PREFIX = 'tokenwise:';
@@ -629,6 +630,8 @@ export async function installHooks(ctx, {
         delete draft.model;
       });
     }));
+    const skillRegistration = await registerRoutingSkill(ctx);
+    if (skillRegistration) registrations.push(skillRegistration);
   } catch (error) {
     await Promise.allSettled(registrations.map(registration => registration.dispose()));
     throw error;

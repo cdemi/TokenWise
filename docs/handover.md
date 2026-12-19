@@ -10,6 +10,13 @@ See [README.md](../README.md) for installation and usage, [architecture.md](arch
 3. Restart the managed OpenCode instance (2.5.1 or 2.6.x). Run `npx @cdemi/tokenwise doctor` for local checks. Exit 3 means the checks passed but this shell has no tool connection. A disabled or broken connection instead reports not ready (exit 2).
 4. Send `tokenwise: Explain the project layout` in OpenChamber. On a block, inspect `npx @cdemi/tokenwise explain <sessionID>`. The plugin can verify quota only in the managed runtime.
 
+## Help skill and pre-dispatch blocks
+
+- Ask an ordinary OpenChamber session “Why did TokenWise choose Flash?” for on-demand `tokenwise-routing` guidance. Loading the skill does not turn routing on. A prompt blocked before dispatch cannot invoke the skill itself; use an ordinary session or run `doctor --json` and `explain <sessionID> --pretty` in the terminal.
+- A `doctor` bundle check verifies the installed asset, not the live skill list. A legacy registration has no skill; reinstall with `npx @cdemi/tokenwise@latest install` and reload the managed instance to refresh a legacy, missing, or invalid bundle.
+- If the bundle verifies but the skill is missing, check that OpenChamber supplied the managed connection and that the running instance has reloaded. A failed quota read alone does not hide it. Check skill permissions and whether a user or project skill with the same ID or name takes precedence.
+- `tokenwise uninstall` and a reload remove the bundled skill with the plugin. Independent skills, config, and state are preserved.
+
 ## Before you change anything
 
 - Keep OpenChamber's built-in limit failover (fallback model/account switching) off so it does not compete with TokenWise's guarded retry. Do not use OpenChamber Auto routing for TokenWise sessions.

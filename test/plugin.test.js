@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { installHooks } from '../src/hooks.js';
 import plugin from '../src/plugin.js';
+import { parseRoutingSkill } from '../src/skill.js';
 
 const first = { providerID: 'openai', id: 'one', variant: 'low' };
 const second = { providerID: 'claude-agent', id: 'two', variant: 'high' };
@@ -62,6 +63,7 @@ async function fixture(t, options = {}) {
         return { dispose() { agents.delete('tokenwise'); } };
       },
     },
+    skill: options.skill,
     storage: {
       get: async key => durable.get(key),
       set: async (key, value) => durable.set(key, structuredClone(value)),
@@ -219,11 +221,77 @@ function setEnv(t, updates) {
   });
 }
 
-function mockUsage(t) {
-  setEnv(t, {
-    OPENCHAMBER_AGENT_TOOL_URL: 'http://127.0.0.1:1234/api/openchamber/agent-tool',
-    OPENCHAMBER_AGENT_TOOL_TOKEN: 'dummy-test-token',
+const skillConnection = {
+  OPENCHAMBER_AGENT_TOOL_URL: 'http://127.0.0.1:1234/api/openchamber/agent-tool',
+  OPENCHAMBER_AGENT_TOOL_TOKEN: 'dummy-test-token',
+};
+
+test('bundled skill has a quoted trigger and near misses distinct from routing opt-in', async () => {
+  const raw = await readFile(new URL('../src/skills/tokenwise-routing/SKILL.md', import.meta.url), 'utf8');
+  assert.match(raw, /^---\nname: tokenwise-routing\ndescription: "[^"\n]+"\n---\n/);
+  const { description, content } = parseRoutingSkill(raw);
+  assert.match(description, /check setup, explain a routed or blocked prompt, diagnose subscription quota or failover, or pin or clear/);
+  assert.match(description, /Skip ordinary coding tasks, generic token counts and unrelated provider errors/);
+  assert.match(content, /Why did TokenWise choose Flash\?/);
+  assert.match(content, /Clear my\s+TokenWise pin/);
+  assert.match(content, /Why did this TokenWise child stop with quota left\?/);
+  assert.match(content, /Skip\s+“Summarize this file” even in a routed session/);
+  assert.match(content, /Loading this skill does not opt\s+in/);
+  assert(raw.split('\n').length <= 105);
+});
+
+test('skill transform replays without duplication and shares agent and hook disposal', async t => {
+  setEnv(t, skillConnection);
+  const fetchUsage = t.mock.method(globalThis, 'fetch', async () => { throw new Error('usage tool disabled'); });
+  let transform;
+  const f = await fixture(t, { skill: {
+    async transform(callback) {
+      transform = callback;
+      return { dispose() { transform = undefined; } };
+    },
+  } });
+  function apply(entries = []) {
+    const editor = { list: () => entries, add: skill => entries.push(skill) };
+    assert.equal(transform(editor), undefined, 'transform callback must be synchronous');
+    return entries;
+  }
+  const [skill] = apply();
+  assert.equal(skill.id, 'tokenwise-routing');
+  assert.equal(skill.name, 'tokenwise-routing');
+  assert.equal(skill.path, 'skill://tokenwise-routing/SKILL.md');
+  assert.match(skill.content, /^# Operate TokenWise in OpenChamber\n/);
+  assert.equal(apply([skill]).length, 1);
+  assert.deepEqual(apply(), [skill], 'fresh editor after replay must receive exactly one identical skill');
+  for (const existing of [
+    { id: skill.id, name: 'another-name', content: 'Keep my same-ID skill' },
+    { id: 'another-id', name: skill.name, content: 'Keep my same-name skill' },
+  ]) {
+    assert.deepEqual(apply([existing]), [existing]);
+  }
+  assert.equal(fetchUsage.mock.callCount(), 0, 'discovery must never read quota');
+  await f.cleanup();
+  assert.equal(transform, undefined);
+  assert(!f.agents.has('tokenwise'));
+  assert.equal(f.hooks.session.size, 0);
+  assert(f.signal.aborted);
+});
+
+test('skill registration and editor failures leave routing hooks active', async t => {
+  setEnv(t, skillConnection);
+  const skill = t.mock.fn(async callback => {
+    callback({ list: () => [], add() { throw new Error('editor rejected skill'); } });
+    throw new Error('host rejected transform');
   });
+  const f = await fixture(t, { skill: { transform: skill } });
+  assert.equal(skill.mock.callCount(), 1);
+  assert(f.agents.has('tokenwise'));
+  await f.prompt('tokenwise: inspect');
+  await f.hooks.session.get('model.request')(f.modelEvent(first));
+  assert.equal(f.requests.length, 2, 'admission and dispatch recheck must still run');
+});
+
+function mockUsage(t) {
+  setEnv(t, skillConnection);
   const now = Date.now();
   t.mock.method(globalThis, 'fetch', async () => Response.json({
     schemaVersion: 1, ok: true, action: 'usage.read',
@@ -242,7 +310,9 @@ test('without OpenChamber only opted-in prompts block and explain how to recover
   const config = join(dir, 'config.json');
   setEnv(t, { TOKENWISE_CONFIG: config, OPENCHAMBER_AGENT_TOOL_URL: undefined, OPENCHAMBER_AGENT_TOOL_TOKEN: undefined });
   await writePluginConfig(config, dir);
-  const f = await fixture(t, { plugin: true });
+  const transform = t.mock.fn();
+  const f = await fixture(t, { plugin: true, skill: { transform } });
+  assert.equal(transform.mock.callCount(), 0, 'plain OpenCode must not advertise the skill');
   await f.prompt('ordinary message');
   await assert.rejects(f.prompt('tokenwise: hello'), /TokenWise needs OpenChamber.*Usage limits \(the agent usage tool\)/);
   await writeFile(config, JSON.stringify({ baseUrl: 'http://localhost:3000' }));

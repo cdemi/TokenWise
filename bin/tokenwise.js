@@ -146,7 +146,11 @@ function generalHelp() {
 Quick start — enable the agent usage tool in OpenChamber Settings → General → Usage limits (the agent usage tool):
   tokenwise install            Detect or choose subscriptions and register the plugin.
   tokenwise doctor             Check config and quota readiness (read-only).
-  tokenwise uninstall          Remove only the plugin registration.
+  tokenwise uninstall          Remove the plugin registration and bundled skill.
+
+OpenChamber automatically makes the tokenwise-routing help skill available in
+the managed instance after reload. Ask "Why did TokenWise choose Flash?"
+Loading the skill does not opt a session into routing.
 
 Usage:
   tokenwise install [--providers <ids>] [--yes] [--no-enrichment] [--json]
@@ -164,7 +168,8 @@ Commands:
             1 error (nothing partial is written before confirmation).
   doctor    Exit 0 ready, 2 not ready, 3 pending (managed quota can only be
             verified inside OpenChamber), 1 error. Never changes anything.
-  uninstall Removes only the OpenCode plugin registration; config and state stay.
+  uninstall Removes the OpenCode plugin registration, including the bundled skill.
+            Config, state, and independent skills stay. Reload the managed instance.
   route     Dry-run routing from stdin JSON: prompt, models (or modelsSearch
             with an OpenChamber models.search envelope), optional task,
             override, exclude, sessionID and usageRead/usage/snapshot. Returns
@@ -221,6 +226,8 @@ preserving existing subscriptions and settings. New configs enable
 public pricing enrichment (anonymous fetches of public model prices from
 models.dev and opencode.ai); --no-enrichment opts out. Then registers the plugin
 in the user plugin directory for OpenChamber's managed OpenCode instance.
+This bundles the tokenwise-routing skill automatically; reload the managed
+instance to see it. Rerun install from the updated package to refresh both.
 `;
 }
 
@@ -228,7 +235,8 @@ function doctorHelp() {
   return `Usage: tokenwise doctor [--config <path>] [--json]
 
 Read-only check of Node, your TokenWise config, and quota readiness for each
-enabled subscription, plus plugin registration. Exit 0 ready, 2 not ready, 3 pending
+enabled subscription, plus plugin registration and skill bundle integrity.
+It does not check live skill visibility. Exit 0 ready, 2 not ready, 3 pending
 (quota is verifiable only inside OpenChamber), 1 error. Enable the agent usage
 tool in OpenChamber Settings → General → Usage limits (the agent usage tool).
 Prints no secrets.
@@ -238,8 +246,9 @@ Prints no secrets.
 function uninstallHelp() {
   return `Usage: tokenwise uninstall [--json]
 
-Removes only the TokenWise plugin entry from your user-level OpenCode config.
-Your TokenWise config and state are left untouched.
+Removes the user-level TokenWise plugin registration and its bundled
+tokenwise-routing skill. Your config, state, and independent skills are kept.
+Reload OpenChamber's managed instance afterward.
 `;
 }
 
