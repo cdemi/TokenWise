@@ -419,10 +419,13 @@ test('OpenCode discovers the registered copy in an OpenChamber managed-config sa
         TOKENWISE_TEST_PROBE_LOG: envProbeLog,
       }),
     });
-    const tokenwise = await waitFor(async () => {
+    const agents = await waitFor(async () => {
       const agents = await server.list('agent');
-      return agents.find(agent => agent.id === 'tokenwise' || agent.name === 'tokenwise');
-    }, { message: 'tokenwise agent in managed-config OpenCode' });
+      return agents.some(agent => agent.id === 'TokenWise') ? agents : undefined;
+    }, { message: 'TokenWise agent in managed-config OpenCode' });
+    const tokenwise = agents.find(agent => agent.id === 'TokenWise');
+    assert.equal(tokenwise.name, 'TokenWise');
+    assert(!agents.some(agent => agent.id === 'tokenwise'));
     assert.equal(tokenwise.mode, 'primary');
     assert.equal(tokenwise.hidden, false);
     assert.match(tokenwise.description, /TokenWise/);

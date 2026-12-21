@@ -43,7 +43,7 @@ in to routing, change the request, or authorize delegation.
 
 ## Route the next prompt
 
-- Start with `tokenwise: <prompt>` or select the `tokenwise` agent. Follow-ups
+- Start with `tokenwise: <prompt>` or select the `TokenWise` agent. Follow-ups
   stay opted in. The plugin strips the directive before inference.
 - Use `tokenwise: pin provider/model[#variant] -- <prompt>` with exact IDs
   from the active model catalog (`models.search`). Omit the variant for

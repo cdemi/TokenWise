@@ -80,7 +80,7 @@ printf '{"prompt":"Summarize the release notes"}\n' | npx @cdemi/tokenwise route
 
 ## Using it
 
-Start a prompt with `tokenwise:` or select the `tokenwise` agent. Follow-ups stay opted in. TokenWise strips the directive before dispatch. Ordinary sessions keep their own model. OpenChamber leads and children keep their roles; owner-selected child models stay pinned. Pool, round, and workflow assignments are skipped.
+Start a prompt with `tokenwise:` or select the `TokenWise` agent. Follow-ups stay opted in. TokenWise strips the directive before dispatch. Ordinary sessions keep their own model. OpenChamber leads and children keep their roles; owner-selected child models stay pinned. Pool, round, and workflow assignments are skipped.
 
 For the commands below, use `npx @cdemi/tokenwise` in place of `tokenwise`, install the CLI with `npm install -g @cdemi/tokenwise`, or run `node bin/tokenwise.js` from a checkout.
 

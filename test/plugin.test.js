@@ -60,7 +60,7 @@ async function fixture(t, options = {}) {
             agents.set(id, draft);
           },
         });
-        return { dispose() { agents.delete('tokenwise'); } };
+        return { dispose() { agents.delete('TokenWise'); } };
       },
     },
     skill: options.skill,
@@ -156,8 +156,8 @@ test('ordinary sessions and approved OpenChamber assignments retain their existi
   }
   assert.deepEqual(f.requests, []);
   assert.deepEqual(f.selections, []);
-  assert.deepEqual(f.agents.get('tokenwise').permissions, f.agents.get('build').permissions);
-  assert.equal(f.agents.get('tokenwise').model, undefined);
+  assert.deepEqual(f.agents.get('TokenWise').permissions, f.agents.get('build').permissions);
+  assert.equal(f.agents.get('TokenWise').model, undefined);
 });
 
 test('admission awaits the cross-provider switch, preserves mentions and checks the actual request', async t => {
@@ -197,7 +197,7 @@ test('admission awaits the cross-provider switch, preserves mentions and checks 
 test('a blocked or revoked quota cannot proceed through admission or the model backstop', async t => {
   let available = false;
   const f = await fixture(t, { route: () => available ? route(first) : quotaUnavailable });
-  f.sessions.get('s').agent = 'tokenwise';
+  f.sessions.get('s').agent = 'TokenWise';
   await assert.rejects(f.prompt('hello'), /usage is unavailable/);
   assert.deepEqual(f.selections, []);
   await assert.rejects(f.hooks.session.get('experimental.model.resolve')(f.modelEvent(first)), /no current approved route/);
@@ -271,7 +271,7 @@ test('skill transform replays without duplication and shares agent and hook disp
   assert.equal(fetchUsage.mock.callCount(), 0, 'discovery must never read quota');
   await f.cleanup();
   assert.equal(transform, undefined);
-  assert(!f.agents.has('tokenwise'));
+  assert(!f.agents.has('TokenWise'));
   assert.equal(f.hooks.session.size, 0);
   assert(f.signal.aborted);
 });
@@ -284,7 +284,7 @@ test('skill registration and editor failures leave routing hooks active', async 
   });
   const f = await fixture(t, { skill: { transform: skill } });
   assert.equal(skill.mock.callCount(), 1);
-  assert(f.agents.has('tokenwise'));
+  assert(f.agents.has('TokenWise'));
   await f.prompt('tokenwise: inspect');
   await f.hooks.session.get('model.request')(f.modelEvent(first));
   assert.equal(f.requests.length, 2, 'admission and dispatch recheck must still run');
@@ -424,13 +424,13 @@ test('delegation requires a fresh ticket for opted-in sessions and keeps pins', 
   await after.hooks.tool.get('execute.before')(ordinary);
   assert.equal(ordinary.input.prompt, 'plain');
 
-  after.sessions.set('agentOnly', { id: 'agentOnly', agent: 'tokenwise', model: first, time: {} });
+  after.sessions.set('agentOnly', { id: 'agentOnly', agent: 'TokenWise', model: first, time: {} });
   await assert.rejects(after.hooks.tool.get('execute.before')({
     sessionID: 'agentOnly', tool: 'subagent', input: { agent: 'explore', prompt: 'check' },
   }), /new TokenWise prompt/);
 
   after.sessions.set('protected', {
-    id: 'protected', agent: 'tokenwise', model: first, time: {},
+    id: 'protected', agent: 'TokenWise', model: first, time: {},
     metadata: { openchamber: { poolId: 'pool' } },
   });
   const protectedTool = { sessionID: 'protected', tool: 'subagent', input: { agent: 'explore', prompt: 'work' } };
@@ -797,10 +797,10 @@ test('an approval and ticket are usable only after OpenCode admits the routed me
   await f.hooks.session.get('model.request')(f.modelEvent(first));
 });
 
-test('a parent opted in by the tokenwise agent gates command children; off and protected parents do not', async t => {
+test('a parent opted in by the TokenWise agent gates command children; off and protected parents do not', async t => {
   const f = await fixture(t);
   const header = 'You are a subagent spawned by another session.\n';
-  f.sessions.get('s').agent = 'tokenwise';
+  f.sessions.get('s').agent = 'TokenWise';
   f.sessions.set('cmd', { id: 'cmd', agent: 'explore', parentID: 's', model: second, time: {} });
   await f.prompt(`${header}first command task`, 'cmd');
   assert.equal(f.requests.at(-1).sessionID, 'cmd');

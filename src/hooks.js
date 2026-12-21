@@ -1,7 +1,7 @@
 import { safeReasons } from './router.js';
 import { registerRoutingSkill } from './skill.js';
 
-const AGENT = 'tokenwise';
+const AGENT = 'TokenWise';
 const PREFIX = 'tokenwise:';
 const CHILD_HEADER = 'You are a subagent spawned by another session.\n';
 const UNKNOWN_QUOTA_COOLDOWN_MS = 120_000;
@@ -218,7 +218,7 @@ export async function installHooks(ctx, {
   }
 
   // A parent is opted in by persisted state or, before its first prompt, by
-  // the tokenwise agent; an explicit off and protected work never cascade.
+  // the TokenWise agent; an explicit off and protected work never cascade.
   async function parentOptedIn(parentID) {
     const mode = await saved(parentID);
     if (mode?.active === false) return false;

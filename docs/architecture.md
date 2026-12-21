@@ -27,7 +27,7 @@ The repository's tests and demos do not touch live configuration. `install` writ
 
 ## Request lifecycle
 
-1. **Activation.** A session is managed when it uses the `tokenwise` agent, starts a prompt with `tokenwise:` (`--`, `auto`, `off`, or `pin provider/model[#variant]` with `--`), or has a persisted active session mode. Ordinary sessions are untouched.
+1. **Activation.** A session is managed when it uses the `TokenWise` agent, starts a prompt with `tokenwise:` (`--`, `auto`, `off`, or `pin provider/model[#variant]` with `--`), or has a persisted active session mode. Ordinary sessions are untouched.
 2. **Protected work.** Sessions with OpenChamber `metadata.openchamber` `poolId`, `roundId`, or `kind: 'workflow-agent'` are skipped so teams, rounds, workflows, and owner-managed assignments keep their approved selections.
 3. **Admission.** Under a per-session lock, TokenWise rejects busy/pending sessions, re-reads session state, classifies role (`lead` from `metadata.openchamber.lead`, `child` from parent/subagent lineage or operator-child/remote-owner metadata, otherwise `regular`), detects image input, and resolves pin precedence: owner-selected child pin, explicit directive pin, remembered picker pin. A picker change after a TokenWise selection becomes a pin until `tokenwise: auto`. A child created without the `subagent` tool (for example a command subtask) under an opted-in parent is gated and keeps its created model as an exact pin.
 4. **Route decision.** `router.route()` loads freshness-bound usage, optional enrichment, quota history, and observations, then calls policy. A blocked decision returns curated reasons and the earliest reset (`retryAt`) without touching a provider.
